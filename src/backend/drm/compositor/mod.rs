@@ -752,11 +752,13 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_partial_update: bool,
         event: bool,
+        tearing: bool,
     ) -> Result<(), crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
         surface.page_flip(
             self.build_planes(surface, supports_fencing, allow_partial_update),
             event,
+            tearing,
         )
     }
 
@@ -967,6 +969,9 @@ where
 struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
     prepared_frame: PreparedFrame<A, F>,
     user_data: U,
+    /// Request an immediate (async/tearing) page flip when this queued frame is
+    /// submitted. Ignored when the frame requires a full atomic commit.
+    tearing: bool,
 }
 
 impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
@@ -1072,6 +1077,7 @@ where
     pending_frame: Option<PendingFrame<A, F, U>>,
     queued_frame: Option<QueuedFrame<A, F, U>>,
     next_frame: Option<PreparedFrame<A, F>>,
+    async_rejection: Option<DrmError>,
 
     swapchain: Swapchain<A>,
 
@@ -1255,6 +1261,7 @@ where
                         pending_frame: None,
                         queued_frame: None,
                         next_frame: None,
+                        async_rejection: None,
                         swapchain,
                         framebuffer_exporter,
                         cursor_size,
@@ -1437,6 +1444,7 @@ where
             pending_frame: None,
             queued_frame: None,
             next_frame: None,
+            async_rejection: None,
             swapchain,
             framebuffer_exporter,
             cursor_size,
@@ -2443,6 +2451,22 @@ where
     /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
     #[profiling::function]
     pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
+        self.queue_frame_tearing(user_data, false)
+    }
+
+    /// Like [`queue_frame`](DrmCompositor::queue_frame), but requests an
+    /// immediate (async/tearing) page flip when `tearing` is `true`.
+    ///
+    /// The flip switches buffers mid-scan instead of waiting for vblank,
+    /// lowering latency at the cost of a visible tear. It only takes effect when
+    /// the frame can be realized as a plane-compatible, modeset-free page flip
+    /// on a driver that advertises async page-flip support (see
+    /// [`DrmCompositor::supports_async_page_flip`]); otherwise this frame is
+    /// submitted as a normal synced flip. Callers should only request tearing
+    /// for steady-state frames the client opted into (e.g. a fullscreen surface
+    /// scanning out on the primary plane).
+    #[profiling::function]
+    pub fn queue_frame_tearing(&mut self, user_data: U, tearing: bool) -> FrameResult<(), A, F> {
         if !self.surface.is_active() {
             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
         }
@@ -2468,6 +2492,7 @@ where
         self.queued_frame = Some(QueuedFrame {
             prepared_frame,
             user_data,
+            tearing,
         });
         if self.pending_frame.is_none() {
             self.submit()?;
@@ -2546,17 +2571,48 @@ where
         let QueuedFrame {
             mut prepared_frame,
             user_data,
+            tearing,
         } = self.queued_frame.take().unwrap();
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
         let flip = if self.surface.commit_pending() {
+            // A pending atomic commit cannot be an async flip (the kernel
+            // rejects async + modeset), so a tearing request degrades to a
+            // normal synced commit for this frame.
             prepared_frame
                 .frame
                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
         } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            let flip = prepared_frame.frame.page_flip(
+                &self.surface,
+                self.supports_fencing,
+                allow_partial_update,
+                true,
+                tearing,
+            );
+            // The driver can reject an async flip for reasons the caller cannot
+            // predict (plane combination, modifier, partial support). An atomic
+            // commit applies whole or not at all, so the same frame can go out
+            // again as a synced flip.
+            if tearing && flip.is_err() {
+                let retry = prepared_frame.frame.page_flip(
+                    &self.surface,
+                    self.supports_fencing,
+                    allow_partial_update,
+                    true,
+                    false,
+                );
+                if retry.is_ok() {
+                    debug!(
+                        error = ?flip.as_ref().err(),
+                        "async page flip rejected, sent the frame as a synced flip"
+                    );
+                    self.async_rejection = flip.err();
+                }
+                retry
+            } else {
+                flip
+            }
         };
 
         let res = self.handle_flip(&prepared_frame, flip);
@@ -2768,6 +2824,25 @@ where
     /// Returns a reference to the underlying drm surface
     pub fn surface(&self) -> &DrmSurface {
         &self.surface
+    }
+
+    /// Returns whether the underlying driver supports immediate (async) page
+    /// flips, i.e. tearing flips requested via
+    /// [`queue_frame_tearing`](DrmCompositor::queue_frame_tearing).
+    ///
+    /// See [`DrmSurface::supports_async_page_flip`] for details.
+    pub fn supports_async_page_flip(&self) -> bool {
+        self.surface.supports_async_page_flip()
+    }
+
+    /// The error of the last tearing frame the driver refused as an async flip, if one
+    /// was since the last call.
+    ///
+    /// That frame went out as a synced flip in the same submit, and the next tearing
+    /// frame tries async again. A caller can use this to stop asking for a window or
+    /// buffer format the driver never tears.
+    pub fn take_async_rejection(&mut self) -> Option<DrmError> {
+        self.async_rejection.take()
     }
 
     /// Get the format of the underlying swapchain
