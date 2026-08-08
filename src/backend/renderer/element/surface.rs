@@ -416,15 +416,12 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
             return OpaqueRegions::default();
         }
 
+        // The transform is the one `damage_since` uses.
+        let dst_size = self.size(scale);
+        let surface_scale = dst_size.to_f64() / self.view.dst.to_f64().to_physical(scale);
         self.opaque_regions
             .iter()
-            .map(|r| {
-                let loc = r.loc.to_physical_precise_round(scale);
-                let size = ((r.size.to_f64().to_physical(scale).to_point() + self.location).to_i32_round()
-                    - self.location.to_i32_round())
-                .to_size();
-                Rectangle::new(loc, size)
-            })
+            .filter_map(|r| round_inwards(r.to_f64().to_physical(surface_scale * scale)))
             .collect::<OpaqueRegions<_, _>>()
     }
 
@@ -435,6 +432,25 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     fn kind(&self) -> Kind {
         self.kind
     }
+}
+
+/// The pixels `rect` covers completely, if there are any.
+///
+/// A pixel in an opaque region is not drawn beneath, so one the surface covers only in part
+/// would show the clear colour through it.
+fn round_inwards(rect: Rectangle<f64, Physical>) -> Option<Rectangle<i32, Physical>> {
+    // An edge on a pixel boundary comes out of the scaling up to 1e-12 beside it. What this
+    // gives away of a pixel is less than one step of a 10 bit colour.
+    const EPSILON: f64 = 1e-4;
+
+    let (start, end) = (rect.loc, rect.loc + rect.size);
+    let (left, top) = (
+        (start.x - EPSILON).ceil() as i32,
+        (start.y - EPSILON).ceil() as i32,
+    );
+    let (right, bottom) = ((end.x + EPSILON).floor() as i32, (end.y + EPSILON).floor() as i32);
+    (left < right && top < bottom)
+        .then(|| Rectangle::new((left, top).into(), (right - left, bottom - top).into()))
 }
 
 impl<R> RenderElement<R> for WaylandSurfaceRenderElement<R>
@@ -470,5 +486,71 @@ where
             ),
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a surface of `mode`'s size, opaque all over, claims at `scale`, and its size there.
+    fn fullscreen(mode: (i32, i32), scale: f64) -> (Option<Rectangle<i32, Physical>>, Size<i32, Physical>) {
+        let mode = Size::<i32, Physical>::from(mode);
+        let dst: Size<i32, Logical> = mode.to_f64().to_logical(scale).to_i32_round();
+        let dst_size: Size<i32, Physical> = dst.to_f64().to_physical(scale).to_i32_round();
+        let surface_scale = dst_size.to_f64() / dst.to_f64().to_physical(scale);
+        let region = Rectangle::from_size(dst).to_f64();
+        let region = round_inwards(region.to_physical(surface_scale * Scale::from(scale)));
+        (region, dst_size)
+    }
+
+    #[test]
+    fn fullscreen_surface_is_opaque_to_its_edges() {
+        for (mode, scale) in [
+            ((3024, 1964), 1.25),
+            ((2560, 1440), 1.2),
+            ((2560, 1600), 1.2),
+            ((3840, 2160), 1.75),
+        ] {
+            let (region, _) = fullscreen(mode, scale);
+            assert_eq!(
+                region,
+                Some(Rectangle::from_size(mode.into())),
+                "{mode:?} at {scale}"
+            );
+        }
+
+        for mode in [
+            (1280, 720),
+            (1920, 1080),
+            (1920, 1200),
+            (2256, 1504),
+            (2560, 1440),
+            (2560, 1600),
+            (2560, 2880),
+            (2880, 1800),
+            (3024, 1964),
+            (3440, 1440),
+            (3456, 2234),
+            (3840, 2160),
+            (5120, 2880),
+        ] {
+            // Fractional scales come in steps of 1/120.
+            for step in 60..=480 {
+                let (region, size) = fullscreen(mode, step as f64 / 120.0);
+                assert_eq!(region, Some(Rectangle::from_size(size)), "{mode:?} at {step}/120");
+            }
+        }
+    }
+
+    #[test]
+    fn pixel_covered_in_part_is_not_opaque() {
+        let region = |x, w| round_inwards(Rectangle::new((x, 0.0).into(), (w, 3.0).into()));
+        let pixels = |x, w| Some(Rectangle::new((x, 0).into(), (w, 3).into()));
+        assert_eq!(region(0.0, 1.5), pixels(0, 1));
+        assert_eq!(region(1.5, 3.0), pixels(2, 2));
+        // One step of 1/120 is the least a scaled edge can be off a pixel.
+        assert_eq!(region(1.0 / 120.0, 4.0 - 2.0 / 120.0), pixels(1, 2));
+        assert_eq!(region(0.3, 0.5), None);
     }
 }
