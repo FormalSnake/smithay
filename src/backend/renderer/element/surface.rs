@@ -416,15 +416,14 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
             return OpaqueRegions::default();
         }
 
+        // Rounded inwards: a pixel claimed here is not drawn beneath, so one the surface
+        // covers only in part would show the clear colour through it. The transform is
+        // the one `damage_since` uses.
+        let dst_size = self.size(scale);
+        let surface_scale = dst_size.to_f64() / self.view.dst.to_f64().to_physical(scale);
         self.opaque_regions
             .iter()
-            .map(|r| {
-                let loc = r.loc.to_physical_precise_round(scale);
-                let size = ((r.size.to_f64().to_physical(scale).to_point() + self.location).to_i32_round()
-                    - self.location.to_i32_round())
-                .to_size();
-                Rectangle::new(loc, size)
-            })
+            .map(|r| r.to_f64().to_physical(surface_scale * scale).to_i32_down())
             .collect::<OpaqueRegions<_, _>>()
     }
 
