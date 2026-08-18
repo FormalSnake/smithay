@@ -21,13 +21,14 @@ use crate::{
         renderer::{Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, element::RenderElement},
     },
     output::OutputModeSource,
+    utils::{Physical, Point},
 };
 
 use super::{
     DrmDevice, DrmError, Planes,
     compositor::{
-        DrmCompositor, FrameError, FrameFlags, FrameResult, PrimaryPlaneElement, RenderFrameError,
-        RenderFrameErrorType, RenderFrameResult,
+        CursorMoveOutcome, DrmCompositor, FrameError, FrameFlags, FrameResult, PrimaryPlaneElement,
+        RenderFrameError, RenderFrameErrorType, RenderFrameResult,
     },
     exporter::ExportFramebuffer,
 };
@@ -740,6 +741,18 @@ where
     /// flips, i.e. tearing flips. See [`DrmSurface::supports_async_page_flip`].
     pub fn supports_async_page_flip(&self) -> bool {
         self.with_compositor(|compositor| compositor.supports_async_page_flip())
+    }
+
+    /// Tries to move the hardware cursor plane without re-rendering.
+    ///
+    /// See [`DrmCompositor::update_cursor_position`] for the coordinate space
+    /// of `location`, the possible outcomes and the required follow-ups.
+    pub fn update_cursor_position(
+        &self,
+        location: Point<i32, Physical>,
+        user_data: U,
+    ) -> FrameResult<CursorMoveOutcome, A, F> {
+        self.with_compositor(|compositor| compositor.update_cursor_position(location, user_data))
     }
 
     /// Commits the current frame for scan-out.
