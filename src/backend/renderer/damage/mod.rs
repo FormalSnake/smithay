@@ -94,7 +94,7 @@
 //! ```
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     sync::Once,
 };
@@ -131,6 +131,9 @@ struct ElementInstanceState {
     last_transform: Transform,
     last_alpha: f32,
     last_z_index: usize,
+    /// Rank among the last frame's instances of elements the current frame has too, set at the
+    /// start of each damage pass.
+    last_shared_rank: usize,
     last_is_framebuffer_effect: bool,
 }
 
@@ -142,14 +145,14 @@ impl ElementInstanceState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
-        z_index: usize,
+        shared_rank: Option<usize>,
         is_framebuffer_effect: bool,
     ) -> bool {
         self.last_src == src
             && self.last_geometry == geometry
             && self.last_transform == transform
             && self.last_alpha == alpha
-            && self.last_z_index == z_index
+            && Some(self.last_shared_rank) == shared_rank
             && self.last_is_framebuffer_effect == is_framebuffer_effect
     }
 }
@@ -168,12 +171,19 @@ impl ElementState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
-        z_index: usize,
+        shared_rank: Option<usize>,
         is_framebuffer_effect: bool,
     ) -> bool {
-        self.last_instances
-            .iter()
-            .any(|instance| instance.matches(src, geometry, transform, alpha, z_index, is_framebuffer_effect))
+        self.last_instances.iter().any(|instance| {
+            instance.matches(
+                src,
+                geometry,
+                transform,
+                alpha,
+                shared_rank,
+                is_framebuffer_effect,
+            )
+        })
     }
 }
 
@@ -201,6 +211,7 @@ pub struct OutputDamageTracker {
     element_damage_index: Vec<usize>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
+    shared_rank_workhouse: Vec<Option<usize>>,
     span: tracing::Span,
 }
 
@@ -267,6 +278,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            shared_rank_workhouse: Default::default(),
             span: info_span!("renderer_damage"),
         }
     }
@@ -287,6 +299,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            shared_rank_workhouse: Default::default(),
             last_state: Default::default(),
             span: info_span!("renderer_damage", output = output.name()),
         }
@@ -309,6 +322,7 @@ impl OutputDamageTracker {
             opaque_regions_index: Default::default(),
             element_damage_index: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            shared_rank_workhouse: Default::default(),
             last_state: Default::default(),
         }
     }
@@ -499,8 +513,35 @@ impl OutputDamageTracker {
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
-        let mut render_element_z_index = 0;
-        for element in elements.iter() {
+
+        // Restacking an element damages it, but only against the elements both frames have:
+        // one that appears or goes away above it does not change how it looks. So its rank
+        // among those counts, not its z-index.
+        let mut shared_ranks = std::mem::take(&mut self.shared_rank_workhouse);
+        shared_ranks.clear();
+        let mut next_rank = 0;
+        shared_ranks.extend(elements.iter().map(|element| {
+            self.last_state.elements.contains_key(element.id()).then(|| {
+                next_rank += 1;
+                next_rank - 1
+            })
+        }));
+        {
+            let current_ids = elements.iter().map(|e| e.id()).collect::<HashSet<_>>();
+            let mut last_instances = self
+                .last_state
+                .elements
+                .iter_mut()
+                .filter(|(id, _)| current_ids.contains(id))
+                .flat_map(|(_, state)| state.last_instances.iter_mut())
+                .collect::<Vec<_>>();
+            last_instances.sort_unstable_by_key(|instance| instance.last_z_index);
+            for (rank, instance) in last_instances.into_iter().enumerate() {
+                instance.last_shared_rank = rank;
+            }
+        }
+
+        for (element, shared_rank) in elements.iter().zip(shared_ranks.iter().copied()) {
             let element_id = element.id();
             let element_loc = element.geometry(output_scale).loc;
 
@@ -549,7 +590,7 @@ impl OutputDamageTracker {
                         element_geometry,
                         element_transform,
                         element_alpha,
-                        render_element_z_index,
+                        shared_rank,
                         element_is_framebuffer_effect,
                     )
                 })
@@ -595,7 +636,6 @@ impl OutputDamageTracker {
             self.opaque_regions_index
                 .push(element_opaque_regions_start_index..element_opaque_regions_end_index);
 
-            render_element_z_index += 1;
             render_elements.push(element);
 
             if let Some(state) = element_render_states.states.get_mut(element_id) {
@@ -624,6 +664,8 @@ impl OutputDamageTracker {
             &mut self.element_visible_area_workhouse,
             &mut element_visible_area_workhouse,
         );
+
+        self.shared_rank_workhouse = shared_ranks;
 
         let mut force_effect_redraw = false;
 
@@ -804,6 +846,7 @@ impl OutputDamageTracker {
                             last_transform: elem_transform,
                             last_alpha: elem_alpha,
                             last_z_index: z_index,
+                            last_shared_rank: 0,
                             last_is_framebuffer_effect: element_is_framebuffer_effect,
                         });
                     } else {
@@ -818,6 +861,7 @@ impl OutputDamageTracker {
                                     last_transform: elem_transform,
                                     last_alpha: elem_alpha,
                                     last_z_index: z_index,
+                                    last_shared_rank: 0,
                                     last_is_framebuffer_effect: element_is_framebuffer_effect,
                                 }],
                             },
@@ -973,5 +1017,162 @@ impl OutputDamageTracker {
                 Err(Error::Rendering(err))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::renderer::element::Id;
+
+    struct TestElement {
+        id: Id,
+        geometry: Rectangle<i32, Physical>,
+        commit: CommitCounter,
+        capture_padding: Option<i32>,
+    }
+
+    impl TestElement {
+        fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+            Self {
+                id: Id::new(),
+                geometry: Rectangle::new((x, y).into(), (w, h).into()),
+                commit: CommitCounter::default(),
+                capture_padding: None,
+            }
+        }
+
+        fn effect(mut self, capture_padding: i32) -> Self {
+            self.capture_padding = Some(capture_padding);
+            self
+        }
+
+        fn same(&self) -> Self {
+            Self {
+                id: self.id.clone(),
+                geometry: self.geometry,
+                commit: self.commit,
+                capture_padding: self.capture_padding,
+            }
+        }
+
+        fn changed(&self) -> Self {
+            let mut element = self.same();
+            element.commit.increment();
+            element
+        }
+    }
+
+    impl Element for TestElement {
+        fn id(&self) -> &Id {
+            &self.id
+        }
+
+        fn current_commit(&self) -> CommitCounter {
+            self.commit
+        }
+
+        fn src(&self) -> Rectangle<f64, BufferCoords> {
+            Rectangle::from_size((self.geometry.size.w as f64, self.geometry.size.h as f64).into())
+        }
+
+        fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+            self.geometry
+        }
+
+        fn alpha(&self) -> f32 {
+            1.0
+        }
+
+        fn is_framebuffer_effect(&self) -> bool {
+            self.capture_padding.is_some()
+        }
+
+        fn framebuffer_capture_region(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+            let padding = self.capture_padding.unwrap_or(0);
+            Rectangle::new(
+                (self.geometry.loc.x - padding, self.geometry.loc.y - padding).into(),
+                (
+                    self.geometry.size.w + 2 * padding,
+                    self.geometry.size.h + 2 * padding,
+                )
+                    .into(),
+            )
+        }
+    }
+
+    fn tracker() -> OutputDamageTracker {
+        OutputDamageTracker::new((200, 200), 1.0, Transform::Normal)
+    }
+
+    fn frame(
+        tracker: &mut OutputDamageTracker,
+        elements: &[TestElement],
+    ) -> (Vec<Rectangle<i32, Physical>>, RenderElementStates) {
+        let (damage, states) = tracker.damage_output(1, elements).unwrap();
+        (damage.cloned().unwrap_or_default(), states)
+    }
+
+    fn needs_capture(states: &RenderElementStates, element: &TestElement) -> bool {
+        states
+            .element_render_state(element.id.clone())
+            .is_some_and(|state| state.needs_capture)
+    }
+
+    #[test]
+    fn element_appearing_above_does_not_damage_elements_below() {
+        let mut tracker = tracker();
+        let window = TestElement::new(0, 0, 100, 100);
+        frame(&mut tracker, &[window.same()]);
+
+        let above = TestElement::new(150, 150, 10, 10);
+        let (damage, _) = frame(&mut tracker, &[above.same(), window.same()]);
+        assert_eq!(damage, vec![above.geometry]);
+
+        let (damage, _) = frame(&mut tracker, &[window.same()]);
+        assert_eq!(damage, vec![above.geometry]);
+    }
+
+    #[test]
+    fn restacking_damages_the_overlap() {
+        let mut tracker = tracker();
+        let a = TestElement::new(0, 0, 100, 100);
+        let b = TestElement::new(50, 50, 100, 100);
+        frame(&mut tracker, &[a.same(), b.same()]);
+
+        let (damage, _) = frame(&mut tracker, &[b.same(), a.same()]);
+        let overlap = Rectangle::new((50, 50).into(), (50, 50).into());
+        assert!(
+            Rectangle::subtract_rects_many([overlap], damage.iter().copied()).is_empty(),
+            "{damage:?}"
+        );
+    }
+
+    #[test]
+    fn effect_ignores_a_recapture_above_it() {
+        let mut tracker = tracker();
+        let upper = TestElement::new(0, 0, 200, 40).effect(10);
+        let window = TestElement::new(0, 20, 100, 100);
+        let lower = TestElement::new(0, 55, 200, 145).effect(10);
+        frame(&mut tracker, &[upper.same(), window.same(), lower.same()]);
+
+        // The window is under `upper` but over `lower`: only `upper` reads it.
+        let (_, states) = frame(&mut tracker, &[upper.same(), window.changed(), lower.same()]);
+        assert!(needs_capture(&states, &upper));
+        assert!(!needs_capture(&states, &lower));
+    }
+
+    #[test]
+    fn effect_sees_a_recapture_below_it() {
+        let mut tracker = tracker();
+        let upper = TestElement::new(0, 0, 200, 30).effect(0);
+        let lower = TestElement::new(0, 20, 200, 100).effect(0);
+        let window = TestElement::new(0, 100, 50, 20);
+        frame(&mut tracker, &[upper.same(), lower.same(), window.same()]);
+
+        // Only `lower` reads the window, but its new output is under `upper`.
+        let (_, states) = frame(&mut tracker, &[upper.same(), lower.same(), window.changed()]);
+        assert!(needs_capture(&states, &lower));
+        assert!(needs_capture(&states, &upper));
     }
 }
