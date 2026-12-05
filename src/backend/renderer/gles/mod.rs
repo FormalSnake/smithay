@@ -177,7 +177,9 @@ enum GlesTargetInternal<'a> {
         texture: GlesTexture,
         sync_lock: RwLockWriteGuard<'a, TextureSync>,
         fbo: ffi::types::GLuint,
-        destruction_callback_sender: Sender<CleanupResource>,
+        /// Set for an FBO made for this bind alone, which the target frees: the texture keeps
+        /// the one made in its own context.
+        owned_fbo: Option<Sender<CleanupResource>>,
     },
     Renderbuffer {
         buf: &'a mut GlesRenderbuffer,
@@ -266,10 +268,10 @@ impl Drop for GlesTargetInternal<'_> {
         match self {
             GlesTargetInternal::Texture {
                 fbo,
-                destruction_callback_sender,
+                owned_fbo: Some(sender),
                 ..
             } => {
-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
+                let _ = sender.send(CleanupResource::FramebufferObject(*fbo));
             }
             GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
                 let _ = buf
@@ -764,6 +766,17 @@ impl GlesRenderer {
 
         let bind = || {
             let mut sync_lock = texture.0.sync.write().unwrap();
+            let own_context = texture.0.context == self.egl.get_context_handle() as usize;
+            let mut kept = texture.0.fbo.lock().unwrap();
+            if let (true, Some(fbo)) = (own_context, *kept) {
+                sync_lock.wait_for_all(&self.gl);
+                return Ok(GlesTarget(GlesTargetInternal::Texture {
+                    texture: texture.clone(),
+                    sync_lock,
+                    fbo,
+                    owned_fbo: None,
+                }));
+            }
             let mut fbo = 0;
             unsafe {
                 sync_lock.wait_for_all(&self.gl);
@@ -792,11 +805,19 @@ impl GlesRenderer {
                 }
             }
 
+            let owned_fbo = match own_context {
+                true => {
+                    *kept = Some(fbo);
+                    None
+                }
+                false => Some(self.gles_cleanup().sender.clone()),
+            };
+            drop(kept);
             Ok(GlesTarget(GlesTargetInternal::Texture {
                 texture: texture.clone(),
                 sync_lock,
-                destruction_callback_sender: self.gles_cleanup().sender.clone(),
                 fbo,
+                owned_fbo,
             }))
         };
 
@@ -937,6 +958,8 @@ impl ImportMemWl for GlesRenderer {
                             size: (width, height).into(),
                             egl_images: None,
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                            context: self.egl.get_context_handle() as usize,
+                            fbo: Mutex::new(None),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
                             cache.insert(id, new.clone());
@@ -1107,6 +1130,8 @@ impl ImportMem for GlesRenderer {
                 size,
                 egl_images: None,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                context: self.egl.get_context_handle() as usize,
+                fbo: Mutex::new(None),
             }
         }));
 
@@ -1252,6 +1277,8 @@ impl ImportEgl for GlesRenderer {
             size: egl.size,
             egl_images: Some(egl.into_images()),
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
+            context: self.egl.get_context_handle() as usize,
+            fbo: Mutex::new(None),
         }));
 
         Ok(texture)
@@ -1302,6 +1329,8 @@ impl ImportDma for GlesRenderer {
                 size: buffer.size(),
                 egl_images: Some(vec![image]),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                context: self.egl.get_context_handle() as usize,
+                fbo: Mutex::new(None),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
             Ok(texture)

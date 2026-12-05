@@ -1,7 +1,7 @@
 use ffi::Gles2;
 
 use super::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A handle to a GLES texture
 ///
@@ -37,6 +37,8 @@ impl GlesTexture {
             size,
             egl_images: None,
             destruction_callback_sender: renderer.gles_cleanup().sender.clone(),
+            context: renderer.egl.get_context_handle() as usize,
+            fbo: Mutex::new(None),
         }))
     }
 
@@ -131,12 +133,23 @@ pub(super) struct GlesTextureInternal {
     pub(super) size: Size<i32, BufferCoord>,
     pub(super) egl_images: Option<Vec<EGLImage>>,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
+    /// The EGL context the texture was made in, whose cleanup queue frees it.
+    pub(super) context: usize,
+    /// The framebuffer a bind in `context` made for the texture, kept until the texture goes:
+    /// NVIDIA's driver spins in glDeleteFramebuffers until the GPU is done with the FBO, so one
+    /// made and freed per bind stalled every frame.
+    pub(super) fbo: Mutex<Option<ffi::types::GLuint>>,
 }
 unsafe impl Send for GlesTextureInternal {}
 unsafe impl Sync for GlesTextureInternal {}
 
 impl Drop for GlesTextureInternal {
     fn drop(&mut self) {
+        if let Some(fbo) = self.fbo.get_mut().unwrap().take() {
+            let _ = self
+                .destruction_callback_sender
+                .send(CleanupResource::FramebufferObject(fbo));
+        }
         let _ = self
             .destruction_callback_sender
             .send(CleanupResource::Texture(self.texture));
