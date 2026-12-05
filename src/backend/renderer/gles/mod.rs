@@ -177,7 +177,9 @@ enum GlesTargetInternal<'a> {
         texture: GlesTexture,
         sync_lock: RwLockWriteGuard<'a, TextureSync>,
         fbo: ffi::types::GLuint,
-        destruction_callback_sender: Sender<CleanupResource>,
+        /// Set when the texture keeps the framebuffer of another renderer, so this one goes
+        /// with the target.
+        _own_fbo: Option<TextureFbo>,
     },
     Renderbuffer {
         buf: &'a mut GlesRenderbuffer,
@@ -264,13 +266,6 @@ impl GlesTargetInternal<'_> {
 impl Drop for GlesTargetInternal<'_> {
     fn drop(&mut self) {
         match self {
-            GlesTargetInternal::Texture {
-                fbo,
-                destruction_callback_sender,
-                ..
-            } => {
-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
-            }
             GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
                 let _ = buf
                     .0
@@ -381,6 +376,24 @@ impl GlesCleanup {
     }
 }
 
+/// A framebuffer a texture is attached to.
+///
+/// Framebuffers are not shared between contexts, not even in a share group, so one goes back to
+/// the renderer that made it and not to [`GlesCleanup`].
+#[derive(Debug)]
+struct TextureFbo {
+    fbo: ffi::types::GLuint,
+    /// The queue of the renderer that made it, which also tells renderers apart.
+    renderer: Arc<Sender<ffi::types::GLuint>>,
+}
+
+impl Drop for TextureFbo {
+    fn drop(&mut self) {
+        // A renderer that is gone took its framebuffers with it.
+        let _ = self.renderer.send(self.fbo);
+    }
+}
+
 /// A renderer utilizing OpenGL ES
 pub struct GlesRenderer {
     // state
@@ -408,6 +421,8 @@ pub struct GlesRenderer {
     buffers: Vec<GlesBuffer>,
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
     vbos: [ffi::types::GLuint; 2],
+    unused_fbo_sender: Arc<Sender<ffi::types::GLuint>>,
+    unused_fbos: mpsc::Receiver<ffi::types::GLuint>,
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
     opaque_damage: Vec<Rectangle<i32, Physical>>,
@@ -729,6 +744,7 @@ impl GlesRenderer {
 
         let profiler = profiler::GpuProfiler::new(&gl, &exts);
 
+        let (unused_fbo_sender, unused_fbos) = mpsc::channel();
         let renderer = GlesRenderer {
             gl,
             egl: context,
@@ -743,6 +759,8 @@ impl GlesRenderer {
             tex_program,
             solid_program,
             vbos,
+            unused_fbo_sender: Arc::new(unused_fbo_sender),
+            unused_fbos,
             min_filter: TextureFilter::Linear,
             max_filter: TextureFilter::Linear,
 
@@ -770,6 +788,19 @@ impl GlesRenderer {
 
         let bind = || {
             let mut sync_lock = texture.0.sync.write().unwrap();
+            let mut kept_fbo = texture.0.fbo.lock().unwrap();
+            if let Some(kept) = kept_fbo
+                .as_ref()
+                .filter(|kept| Arc::ptr_eq(&kept.renderer, &self.unused_fbo_sender))
+            {
+                sync_lock.wait_for_all(&self.gl);
+                return Ok(GlesTarget(GlesTargetInternal::Texture {
+                    texture: texture.clone(),
+                    sync_lock,
+                    fbo: kept.fbo,
+                    _own_fbo: None,
+                }));
+            }
             let mut fbo = 0;
             unsafe {
                 sync_lock.wait_for_all(&self.gl);
@@ -807,11 +838,21 @@ impl GlesRenderer {
                 }
             }
 
+            let new_fbo = TextureFbo {
+                fbo,
+                renderer: self.unused_fbo_sender.clone(),
+            };
+            let own_fbo = if kept_fbo.is_none() {
+                *kept_fbo = Some(new_fbo);
+                None
+            } else {
+                Some(new_fbo)
+            };
             Ok(GlesTarget(GlesTargetInternal::Texture {
                 texture: texture.clone(),
                 sync_lock,
-                destruction_callback_sender: self.gles_cleanup().sender.clone(),
                 fbo,
+                _own_fbo: own_fbo,
             }))
         };
 
@@ -842,6 +883,15 @@ impl GlesRenderer {
         self.dmabuf_cache.retain(|entry, _tex| !entry.is_gone());
         self.buffers.retain(|buffer| !buffer.0.dmabuf.is_gone());
         self.gles_cleanup().cleanup(&self.egl, &self.gl)?;
+        for fbo in self.unused_fbos.try_iter() {
+            if !self.egl.is_current() {
+                if let Err(err) = unsafe { self.egl.make_current() } {
+                    let _ = self.unused_fbo_sender.send(fbo);
+                    return Err(err.into());
+                }
+            }
+            unsafe { self.gl.DeleteFramebuffers(1, &fbo) };
+        }
         Ok(())
     }
 
@@ -957,6 +1007,7 @@ impl ImportMemWl for GlesRenderer {
                             size: (width, height).into(),
                             egl_images: None,
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                            fbo: Mutex::new(None),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
                             cache.insert(id, new.clone());
@@ -1127,6 +1178,7 @@ impl ImportMem for GlesRenderer {
                 size,
                 egl_images: None,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                fbo: Mutex::new(None),
             }
         }));
 
@@ -1272,6 +1324,7 @@ impl ImportEgl for GlesRenderer {
             size: egl.size,
             egl_images: Some(egl.into_images()),
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
+            fbo: Mutex::new(None),
         }));
 
         Ok(texture)
@@ -1322,6 +1375,7 @@ impl ImportDma for GlesRenderer {
                 size: buffer.size(),
                 egl_images: Some(vec![image]),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                fbo: Mutex::new(None),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
             Ok(texture)
