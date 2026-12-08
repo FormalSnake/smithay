@@ -424,6 +424,15 @@ impl<E: SpaceElement + PartialEq> Space<E> {
     /// wayland socket flush.
     #[profiling::function]
     pub fn refresh(&mut self) {
+        self.refresh_with(|_, _| true);
+    }
+
+    /// [`Space::refresh`], where an element enters only the outputs `enters`
+    /// allows it and leaves any other it overlaps. A client is never told
+    /// it entered an output the compositor would only take back in the
+    /// same flush.
+    #[profiling::function]
+    pub fn refresh_with(&mut self, mut enters: impl FnMut(&E, &Output) -> bool) {
         self.elements.retain(|e| e.alive());
 
         let outputs = self
@@ -440,7 +449,10 @@ impl<E: SpaceElement + PartialEq> Space<E> {
 
             for (output, output_geometry) in &outputs {
                 // Check if the bounding box of the toplevel intersects with the output
-                if let Some(mut overlap) = output_geometry.intersection(bbox) {
+                let overlap = output_geometry
+                    .intersection(bbox)
+                    .filter(|_| enters(&e.element, output));
+                if let Some(mut overlap) = overlap {
                     // output_enter expects the overlap to be relative to the element
                     overlap.loc -= bbox.loc;
                     let old = e.outputs.insert(output.clone(), overlap);
