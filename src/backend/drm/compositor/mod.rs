@@ -1078,6 +1078,7 @@ where
     queued_frame: Option<QueuedFrame<A, F, U>>,
     next_frame: Option<PreparedFrame<A, F>>,
     async_rejection: Option<DrmError>,
+    vrr_rejection: Option<DrmError>,
 
     swapchain: Swapchain<A>,
 
@@ -1262,6 +1263,7 @@ where
                         queued_frame: None,
                         next_frame: None,
                         async_rejection: None,
+                        vrr_rejection: None,
                         swapchain,
                         framebuffer_exporter,
                         cursor_size,
@@ -1445,6 +1447,7 @@ where
             queued_frame: None,
             next_frame: None,
             async_rejection: None,
+            vrr_rejection: None,
             swapchain,
             framebuffer_exporter,
             cursor_size,
@@ -2536,9 +2539,11 @@ where
             }
         }
 
-        let flip = prepared_frame
-            .frame
-            .commit(&self.surface, self.supports_fencing, false, false);
+        let flip = self.with_vrr_fallback(|this| {
+            prepared_frame
+                .frame
+                .commit(&this.surface, this.supports_fencing, false, false)
+        });
 
         let res = self.handle_flip(&prepared_frame, flip);
 
@@ -2575,7 +2580,67 @@ where
         } = self.queued_frame.take().unwrap();
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
-        let flip = if self.surface.commit_pending() {
+        let flip =
+            self.with_vrr_fallback(|this| this.flip(&mut prepared_frame, allow_partial_update, tearing));
+
+        let res = self.handle_flip(&prepared_frame, flip);
+
+        if res.is_ok() {
+            self.pending_frame = Some(PendingFrame {
+                frame: prepared_frame.frame,
+                user_data,
+            });
+        }
+
+        res
+    }
+
+    /// Runs `send`, which commits a frame, and once more with VRR off when the driver rejects
+    /// the frame with VRR on.
+    fn with_vrr_fallback(
+        &mut self,
+        mut send: impl FnMut(&mut Self) -> Result<(), DrmError>,
+    ) -> Result<(), DrmError> {
+        let vrr = self.surface.vrr_flags();
+        let flip = send(self);
+        let rejected = match &flip {
+            Err(DrmError::TestFailed(_)) => true,
+            Err(DrmError::Access(access)) => access.source.kind() == ErrorKind::InvalidInput,
+            _ => false,
+        };
+        if !rejected || !(vrr.0 || vrr.1) {
+            return flip;
+        }
+
+        self.surface.set_vrr_flags((false, false));
+        let retry = send(self);
+        if retry.is_err() {
+            self.surface.set_vrr_flags(vrr);
+            return flip;
+        }
+        debug!(error = ?flip.as_ref().err(), "frame rejected with VRR enabled, sent it without VRR");
+        self.vrr_rejection = flip.err();
+        self.forget_failed_planes();
+        retry
+    }
+
+    /// Has the next frame test every plane again. The plane tests carry the VRR flag, so what
+    /// failed with it can pass without it and the other way round.
+    fn forget_failed_planes(&mut self) {
+        for state in self.element_states.values_mut() {
+            for instance in state.instances.iter_mut() {
+                instance.failed_planes = PlanesSnapshot::default();
+            }
+        }
+    }
+
+    fn flip(
+        &mut self,
+        prepared_frame: &mut PreparedFrame<A, F>,
+        allow_partial_update: bool,
+        tearing: bool,
+    ) -> Result<(), DrmError> {
+        if self.surface.commit_pending() {
             // A pending atomic commit cannot be an async flip (the kernel
             // rejects async + modeset), so a tearing request degrades to a
             // normal synced commit for this frame.
@@ -2613,18 +2678,7 @@ where
             } else {
                 flip
             }
-        };
-
-        let res = self.handle_flip(&prepared_frame, flip);
-
-        if res.is_ok() {
-            self.pending_frame = Some(PendingFrame {
-                frame: prepared_frame.frame,
-                user_data,
-            });
         }
-
-        res
     }
 
     fn handle_flip(
@@ -2796,13 +2850,25 @@ where
         self.surface.vrr_enabled()
     }
 
+    /// The error of the last frame the driver rejected with VRR enabled, if one
+    /// was since the last call. That frame went out without VRR, which stays off
+    /// ([`DrmCompositor::vrr_enabled`] is `false`) until [`DrmCompositor::use_vrr`].
+    pub fn take_vrr_rejection(&mut self) -> Option<DrmError> {
+        self.vrr_rejection.take()
+    }
+
     /// Tries to set variable refresh rate (VRR) for the next frame.
     ///
     /// Doing so might cause the next frame to trigger a modeset.
     /// Check [`DrmCompositor::vrr_supported`], which indicates if VRR can be
     /// used without a modeset on the attached connectors.
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
-        self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
+        let before = self.surface.vrr_enabled();
+        self.surface.use_vrr(vrr).map_err(FrameError::DrmError)?;
+        if self.surface.vrr_enabled() != before {
+            self.forget_failed_planes();
+        }
+        Ok(())
     }
 
     /// Set the [`DebugFlags`] to use

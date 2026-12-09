@@ -685,6 +685,15 @@ impl AtomicDrmSurface {
         Ok(())
     }
 
+    pub(crate) fn vrr_flags(&self) -> (bool, bool) {
+        (self.state.read().unwrap().vrr, self.pending.read().unwrap().vrr)
+    }
+
+    pub(crate) fn set_vrr_flags(&self, (current, pending): (bool, bool)) {
+        self.state.write().unwrap().vrr = current;
+        self.pending.write().unwrap().vrr = pending;
+    }
+
     pub fn commit_pending(&self) -> bool {
         *self.pending.read().unwrap() != *self.state.read().unwrap()
     }
