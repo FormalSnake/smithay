@@ -1110,6 +1110,7 @@ where
     queued_frame: Option<QueuedFrame<A, F, U>>,
     next_frame: Option<PreparedFrame<A, F>>,
     vrr_rejection: Option<DrmError>,
+    async_rejection: Option<DrmError>,
 
     swapchain: Swapchain<A>,
 
@@ -1294,6 +1295,7 @@ where
                         queued_frame: None,
                         next_frame: None,
                         vrr_rejection: None,
+                        async_rejection: None,
                         swapchain,
                         framebuffer_exporter,
                         cursor_size,
@@ -1477,6 +1479,7 @@ where
             queued_frame: None,
             next_frame: None,
             vrr_rejection: None,
+            async_rejection: None,
             swapchain,
             framebuffer_exporter,
             cursor_size,
@@ -2791,7 +2794,7 @@ where
     }
 
     fn flip(
-        &self,
+        &mut self,
         prepared_frame: &mut PreparedFrame<A, F>,
         allow_partial_update: bool,
         tearing: bool,
@@ -2824,6 +2827,7 @@ where
                     error = ?flip.as_ref().err(),
                     "async (tearing) page flip rejected by the driver; retrying as a synced flip"
                 );
+                self.async_rejection = flip.err();
                 prepared_frame.frame.page_flip(
                     &self.surface,
                     self.supports_fencing,
@@ -3011,6 +3015,13 @@ where
     /// ([`DrmCompositor::vrr_enabled`] is `false`) until [`DrmCompositor::use_vrr`].
     pub fn take_vrr_rejection(&mut self) -> Option<DrmError> {
         self.vrr_rejection.take()
+    }
+
+    /// The error of the last tearing frame the driver refused as an async
+    /// flip, if one was since the last call. That frame went out as a synced
+    /// flip in the same submit; the next tearing frame tries async again.
+    pub fn take_async_rejection(&mut self) -> Option<DrmError> {
+        self.async_rejection.take()
     }
 
     /// Tries to set variable refresh rate (VRR) for the next frame.
