@@ -328,6 +328,23 @@ impl DrmSurface {
         }
     }
 
+    /// The VRR flag of the state on screen and of the state the next commit
+    /// sets: a page flip carries the first, a commit the second.
+    pub(crate) fn vrr_flags(&self) -> (bool, bool) {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.vrr_flags(),
+            DrmSurfaceInternal::Legacy(_) => (false, false),
+        }
+    }
+
+    /// Sets both flags with no test commit, for retrying a frame without VRR
+    /// and putting them back when the retry fails too.
+    pub(crate) fn set_vrr_flags(&self, flags: (bool, bool)) {
+        if let DrmSurfaceInternal::Atomic(surf) = &*self.internal {
+            surf.set_vrr_flags(flags);
+        }
+    }
+
     /// Returns whether the underlying driver supports immediate (async) page
     /// flips — i.e. tearing flips via `DRM_MODE_PAGE_FLIP_ASYNC`.
     ///
