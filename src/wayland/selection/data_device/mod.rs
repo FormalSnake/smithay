@@ -672,6 +672,48 @@ pub fn set_data_device_selection<D>(
         .set_clipboard_selection::<D>(dh, Some(selection));
 }
 
+/// Offer the client with data device focus something of the compositor's to paste, in place of
+/// the selection
+///
+/// The seat's selection stays as it is: its owner is not cancelled, and neither data control
+/// clients such as a clipboard history nor [`SelectionHandler::new_selection`] hear of this. A
+/// compositor can so insert text into a client without text-input: offer it, send the client its
+/// paste shortcut, wait for [`SelectionHandler::send_selection`] with `user_data`, and call
+/// [`end_data_device_paste`]. A focus change ends it as well.
+///
+/// Returns `false` if there is no focused client, or if it has no data device.
+#[instrument(name = "wayland_data_device", level = "debug", skip(dh, seat, user_data), fields(seat = seat.name()))]
+pub fn offer_data_device_paste<D>(
+    dh: &DisplayHandle,
+    seat: &Seat<D>,
+    mime_types: Vec<String>,
+    user_data: D::SelectionUserData,
+) -> bool
+where
+    D: SeatHandler + DataDeviceHandler + 'static,
+{
+    let Some(seat_data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() else {
+        return false;
+    };
+    let source = CompositorSelectionProvider {
+        ty: SelectionTarget::Clipboard,
+        mime_types,
+        user_data,
+    };
+    seat_data.borrow_mut().offer_paste::<D>(dh, source)
+}
+
+/// Give the focused client the seat's selection again after [`offer_data_device_paste`]
+#[instrument(name = "wayland_data_device", level = "debug", skip_all, fields(seat = seat.name()))]
+pub fn end_data_device_paste<D>(dh: &DisplayHandle, seat: &Seat<D>)
+where
+    D: SeatHandler + DataDeviceHandler + 'static,
+{
+    if let Some(seat_data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
+        seat_data.borrow_mut().end_paste::<D>(dh);
+    }
+}
+
 /// Errors happening when requesting selection contents
 #[derive(Debug, thiserror::Error)]
 pub enum SelectionRequestError {
@@ -844,3 +886,6 @@ mod handlers {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

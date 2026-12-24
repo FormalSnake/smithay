@@ -4,6 +4,7 @@ use wayland_server::{Client, DisplayHandle, Resource};
 
 use super::device::SelectionDevice;
 use super::offer::{OfferReplySource, SelectionOffer};
+use super::source::CompositorSelectionProvider;
 use super::{SelectionHandler, SelectionTarget};
 
 /// Seat data used to handle regular selection operations.
@@ -13,6 +14,8 @@ pub(crate) struct SeatData<U: Clone + Sync + Send + 'static> {
     known_devices: Vec<SelectionDevice>,
     clipboard_selection: Option<OfferReplySource<U>>,
     clipboard_selection_focus: Option<Client>,
+    /// The focused client was offered something in place of the clipboard selection.
+    clipboard_paste: bool,
     primary_selection: Option<OfferReplySource<U>>,
     primary_selection_focus: Option<Client>,
 }
@@ -50,6 +53,7 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     {
         if self.clipboard_selection_focus != new_focus {
             self.clipboard_selection_focus = new_focus;
+            self.clipboard_paste = false;
             self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, false)
         }
     }
@@ -71,6 +75,44 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
         }
         self.clipboard_selection = new_selection;
         self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, true)
+    }
+
+    /// Offer `source` to the focused client in place of the clipboard selection, which stays as
+    /// it is. Returns whether that client has a data device to offer it to.
+    pub fn offer_paste<D>(&mut self, dh: &DisplayHandle, source: CompositorSelectionProvider<U>) -> bool
+    where
+        D: SelectionHandler<SelectionUserData = U> + 'static,
+    {
+        let Some(client) = self.clipboard_selection_focus.as_ref() else {
+            return false;
+        };
+        let mut offered = false;
+        for device in self.known_devices.iter().filter(|device| {
+            matches!(device, SelectionDevice::DataDevice(_))
+                && dh.get_client(device.id()).is_ok_and(|c| c == *client)
+        }) {
+            let source = OfferReplySource::Compositor(source.clone());
+            let mime_types = source.mime_types();
+            let offer = SelectionOffer::new::<D>(dh, device, client.id(), source);
+            device.offer(&offer);
+            for mime_type in mime_types {
+                offer.offer(mime_type);
+            }
+            device.selection(&offer);
+            offered = true;
+        }
+        self.clipboard_paste |= offered;
+        offered
+    }
+
+    /// End [`offer_paste`](Self::offer_paste): the focused client gets the current selection.
+    pub fn end_paste<D>(&mut self, dh: &DisplayHandle)
+    where
+        D: SelectionHandler<SelectionUserData = U> + 'static,
+    {
+        if std::mem::take(&mut self.clipboard_paste) {
+            self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, false);
+        }
     }
 
     /// Change focus for the primary selection to `new_focus` client. Providing `None` will
@@ -146,7 +188,8 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
             .filter(|&device| match device {
                 // NOTE: filter by actual type here to not get a missmpatches when using selections
                 // later on.
-                SelectionDevice::DataDevice(_) => ty == SelectionTarget::Clipboard,
+                // The end of a paste sends the selection of that moment.
+                SelectionDevice::DataDevice(_) => ty == SelectionTarget::Clipboard && !self.clipboard_paste,
                 SelectionDevice::Primary(_) => ty == SelectionTarget::Primary,
                 SelectionDevice::WlrDataControl(data_control) => {
                     // Primary selection is available for data control only since v2.
@@ -221,6 +264,7 @@ impl<U: Clone + Send + Sync + 'static> Default for SeatData<U> {
             known_devices: Vec::new(),
             clipboard_selection: None,
             clipboard_selection_focus: None,
+            clipboard_paste: false,
             primary_selection: None,
             primary_selection_focus: None,
         }
