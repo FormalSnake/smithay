@@ -120,7 +120,7 @@ where
         &self,
         _state: &mut D,
         _client: &wayland_server::Client,
-        _resource: &wp_viewporter::WpViewporter,
+        resource: &wp_viewporter::WpViewporter,
         request: <wp_viewporter::WpViewporter as wayland_server::Resource>::Request,
         _dhandle: &DisplayHandle,
         data_init: &mut wayland_server::DataInit<'_, D>,
@@ -136,7 +136,7 @@ where
                 });
 
                 if already_has_viewport {
-                    surface.post_error(
+                    resource.post_error(
                         wp_viewporter::Error::ViewportExists,
                         "the surface already has a viewport object associated",
                     );
@@ -150,6 +150,10 @@ where
                     },
                 );
                 let initial = with_states(&surface, |states| {
+                    // `ensure_viewport_valid` may have inserted the state before without the hook.
+                    let initial = states
+                        .data_map
+                        .insert_if_missing_threadsafe(|| ViewportHookInstalled);
                     let inserted = states
                         .data_map
                         .insert_if_missing_threadsafe::<ViewporterSurfaceState, _>(|| {
@@ -168,7 +172,7 @@ where
                             .unwrap() = Some(ViewportMarker(viewport.downgrade()));
                     }
 
-                    inserted
+                    initial
                 });
 
                 // only add the pre-commit hook once for the surface
@@ -297,6 +301,8 @@ where
 pub struct ViewportState {
     surface: Weak<wl_surface::WlSurface>,
 }
+
+struct ViewportHookInstalled;
 
 pub(crate) struct ViewportMarker(Weak<wp_viewport::WpViewport>);
 
