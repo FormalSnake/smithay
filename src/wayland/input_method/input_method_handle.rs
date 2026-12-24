@@ -380,7 +380,10 @@ where
         // Only the active instance leaving frees the seat.
         if self.handle.is_active_instance(input_method) {
             self.handle.inner.lock().unwrap().instance = None;
-            self.text_input_handle.leave();
+            // The compositor stays an input method without it, so the field stays entered.
+            if !self.text_input_handle.compositor_input_method() {
+                self.text_input_handle.leave();
+            }
         }
     }
 }
