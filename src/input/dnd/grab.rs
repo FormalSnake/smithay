@@ -527,6 +527,7 @@ where
     }
 
     fn cancel(&mut self, data: &mut D, handle: &mut TouchInnerHandle<'_, D>) {
+        handle.cancel(data);
         handle.unset_grab(self, data);
     }
 
