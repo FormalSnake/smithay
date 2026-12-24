@@ -162,8 +162,6 @@ impl RendererSurfaceState {
                     return;
                 }
                 self.buffer_has_alpha = buffer_has_alpha(&buffer);
-                self.buffer_scale = attrs.buffer_scale;
-                self.buffer_transform = attrs.buffer_transform.into();
 
                 if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
                     self.buffer = Some(Buffer {
@@ -190,6 +188,16 @@ impl RendererSurfaceState {
             // nothing to be done without a buffer
             return;
         };
+
+        // both can change without a new buffer, and then all of the old one looks different
+        let buffer_transform = attrs.buffer_transform.into();
+        if (self.buffer_scale, self.buffer_transform) != (attrs.buffer_scale, buffer_transform) {
+            self.buffer_scale = attrs.buffer_scale;
+            self.buffer_transform = buffer_transform;
+            if !new_buffer {
+                self.damage.add([Rectangle::from_size(buffer_dimensions)]);
+            }
+        }
 
         let surface_size = buffer_dimensions.to_logical(self.buffer_scale, self.buffer_transform);
         let surface_view = SurfaceView::from_states(states, surface_size, attrs.client_scale);
