@@ -713,7 +713,11 @@ impl DmabufState {
             );
 
         let formats = Arc::new(formats);
-        let version = if default_feedback.is_some() { 6 } else { 3 };
+        // Not 6, in which no `main_device` is sent. Mesa from 26.3 on binds that version and still drops the feedback of a
+        // surface when the event did not come: `create_dri_image_from_dmabuf_feedback` in EGL's `platform_wayland.c`, and
+        // the pick of a tranche in `wsi_common_wayland.c`. Its buffers then never get the layout that a plane takes. This can
+        // be 6 again once both take feedback without a main device.
+        let version = if default_feedback.is_some() { 5 } else { 3 };
 
         let known_default_feedbacks = Arc::new(Mutex::new(Vec::new()));
         let default_feedback = default_feedback.map(|f| Arc::new(Mutex::new(f.clone())));
