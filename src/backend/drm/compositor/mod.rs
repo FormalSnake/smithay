@@ -145,7 +145,7 @@ use wayland_server::{Resource, protocol::wl_buffer::WlBuffer};
 
 #[cfg(feature = "renderer_pixman")]
 use crate::backend::renderer::{
-    Frame as _, ImportAll,
+    Frame as _, ImportAll, ImportDma as _,
     pixman::{PixmanError, PixmanRenderer, PixmanTexture},
 };
 use crate::{
@@ -153,7 +153,7 @@ use crate::{
         SwapBuffersError,
         allocator::{
             Allocator, Buffer, Slot, Swapchain,
-            dmabuf::{AsDmabuf, Dmabuf},
+            dmabuf::{AsDmabuf, Dmabuf, WeakDmabuf},
             format::{get_bpp, get_opaque, has_alpha},
             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
         },
@@ -209,6 +209,7 @@ impl RenderElementState {
 #[derive(Debug)]
 enum ScanoutBuffer<B: Buffer> {
     Wayland(crate::backend::renderer::utils::Buffer),
+    Dmabuf(Dmabuf),
     Swapchain(Arc<Slot<B>>),
     Cursor(Arc<GbmBuffer>),
 }
@@ -217,6 +218,7 @@ impl<B: Buffer> Clone for ScanoutBuffer<B> {
     fn clone(&self) -> Self {
         match self {
             Self::Wayland(arg0) => Self::Wayland(arg0.clone()),
+            Self::Dmabuf(arg0) => Self::Dmabuf(arg0.clone()),
             Self::Swapchain(arg0) => Self::Swapchain(arg0.clone()),
             Self::Cursor(arg0) => Self::Cursor(arg0.clone()),
         }
@@ -244,6 +246,7 @@ impl<B: Buffer> ScanoutBuffer<B> {
     fn from_underlying_storage(storage: UnderlyingStorage<'_>) -> Option<Self> {
         match storage {
             UnderlyingStorage::Wayland(buffer) => Some(Self::Wayland(buffer.clone())),
+            UnderlyingStorage::Dmabuf(dmabuf) => Some(Self::Dmabuf(dmabuf.clone())),
             UnderlyingStorage::Memory { .. } => None,
             UnderlyingStorage::SolidColor(_) => None,
         }
@@ -337,6 +340,7 @@ impl<B: Buffer, F: Framebuffer> Framebuffer for DrmScanoutBuffer<B, F> {
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 enum ElementFramebufferCacheBuffer {
     Wayland(wayland_server::Weak<WlBuffer>),
+    Dmabuf(WeakDmabuf),
 }
 
 impl ElementFramebufferCacheBuffer {
@@ -344,6 +348,7 @@ impl ElementFramebufferCacheBuffer {
     fn from_underlying_storage(storage: &UnderlyingStorage<'_>) -> Option<Self> {
         match storage {
             UnderlyingStorage::Wayland(buffer) => Some(Self::Wayland(buffer.downgrade())),
+            UnderlyingStorage::Dmabuf(dmabuf) => Some(Self::Dmabuf(dmabuf.weak())),
             UnderlyingStorage::Memory { .. } => None,
             UnderlyingStorage::SolidColor(_) => None,
         }
@@ -372,6 +377,7 @@ impl ElementFramebufferCacheKey {
     fn is_alive(&self) -> bool {
         match self.buffer {
             ElementFramebufferCacheBuffer::Wayland(ref buffer) => buffer.is_alive(),
+            ElementFramebufferCacheBuffer::Dmabuf(ref dmabuf) => !dmabuf.is_gone(),
         }
     }
 }
@@ -514,6 +520,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneConfig<B, F> {
 #[derive(Debug, Clone)]
 struct PlaneElementState {
     id: Id,
+    kind: Kind,
     commit: CommitCounter,
     z_index: usize,
     cursor_size: Option<Size<i32, Physical>>,
@@ -2424,20 +2431,27 @@ where
             PrimaryPlaneElement::Element(primary_plane_scanout_element.unwrap())
         };
 
+        // without a cursor plane the cursor can be on an overlay plane
+        let is_cursor = |plane: &plane::Handle, state: &PlaneState<_, _>| {
+            self.planes.cursor.iter().any(|p| *plane == p.handle)
+                || (self.planes.overlay.iter().any(|p| *plane == p.handle)
+                    && state
+                        .element_state
+                        .as_ref()
+                        .is_some_and(|e| e.kind == Kind::Cursor))
+        };
+
         // if the update only contains a cursor position update, skip it for vrr
         if frame_flags.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES)
             && allow_partial_update
             && next_frame_state.planes.iter().all(|(plane, state)| {
                 state.skip
-                    || (self.planes.cursor.iter().any(|p| *plane == p.handle)
+                    || (is_cursor(plane, state)
                         && state.buffer().map(|b| &b.fb)
                             == previous_state.plane_buffer(*plane).map(|b| &b.fb))
             })
         {
-            for plane in self.planes.cursor.iter() {
-                let Some(state) = next_frame_state.plane_state_mut(plane.handle) else {
-                    continue;
-                };
+            for (_, state) in next_frame_state.planes.iter_mut() {
                 state.skip = true;
             }
         }
@@ -3620,6 +3634,7 @@ where
                         }
                     }
                 }
+                UnderlyingStorage::Dmabuf(dmabuf) => pixman_renderer.import_dmabuf(dmabuf, None).ok(),
                 UnderlyingStorage::SolidColor(_) => None,
             }?;
 
@@ -3718,6 +3733,7 @@ where
             needs_test: !is_compatible,
             element_state: Some(PlaneElementState {
                 id: element.id().clone(),
+                kind: element.kind(),
                 commit: element.current_commit(),
                 z_index: element_zindex,
                 cursor_size: Some(element_size),
@@ -4335,6 +4351,7 @@ where
             needs_test: true,
             element_state: Some(PlaneElementState {
                 id: element_id.clone(),
+                kind: element.kind(),
                 commit: element.current_commit(),
                 z_index: element_config.z_index,
                 cursor_size: None,
@@ -4402,25 +4419,26 @@ fn apply_underlying_storage_transform(
     element_transform: Transform,
     storage: &UnderlyingStorage<'_>,
 ) -> Transform {
-    match storage {
-        UnderlyingStorage::Wayland(buffer) => {
-            if buffer_y_inverted(buffer).unwrap_or(false) {
-                match element_transform {
-                    Transform::Normal => Transform::Flipped,
-                    Transform::_90 => Transform::Flipped90,
-                    Transform::_180 => Transform::Flipped180,
-                    Transform::_270 => Transform::Flipped270,
-                    Transform::Flipped => Transform::Normal,
-                    Transform::Flipped90 => Transform::_90,
-                    Transform::Flipped180 => Transform::_180,
-                    Transform::Flipped270 => Transform::_270,
-                }
-            } else {
-                element_transform
-            }
+    let y_inverted = match storage {
+        UnderlyingStorage::Wayland(buffer) => buffer_y_inverted(buffer).unwrap_or(false),
+        UnderlyingStorage::Dmabuf(dmabuf) => dmabuf.y_inverted(),
+        UnderlyingStorage::Memory { .. } => false,
+        UnderlyingStorage::SolidColor(_) => false,
+    };
+
+    if y_inverted {
+        match element_transform {
+            Transform::Normal => Transform::Flipped,
+            Transform::_90 => Transform::Flipped90,
+            Transform::_180 => Transform::Flipped180,
+            Transform::_270 => Transform::Flipped270,
+            Transform::Flipped => Transform::Normal,
+            Transform::Flipped90 => Transform::_90,
+            Transform::Flipped180 => Transform::_180,
+            Transform::Flipped270 => Transform::_270,
         }
-        UnderlyingStorage::Memory { .. } => element_transform,
-        UnderlyingStorage::SolidColor(_) => element_transform,
+    } else {
+        element_transform
     }
 }
 
@@ -4597,6 +4615,8 @@ where
 
             copy_to_bo(memory, memory.stride() as usize, bpp, size.w, size.h)
         }
+        // A dmabuf can have any layout, pixman checks that when it imports it
+        UnderlyingStorage::Dmabuf(_) => false,
         UnderlyingStorage::SolidColor(_) => false,
     }
 }
@@ -4763,3 +4783,6 @@ fn drm_compositor_is_send() {
     is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
     );
 }
+
+#[cfg(test)]
+mod tests;

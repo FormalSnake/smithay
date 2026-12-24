@@ -3,13 +3,15 @@
 use std::os::unix::io::AsFd;
 
 use drm::node::DrmNode;
+use drm_fourcc::DrmModifier;
 
 use super::{ExportBuffer, ExportFramebuffer};
 #[cfg(feature = "wayland_frontend")]
 use crate::backend::drm::gbm::framebuffer_from_wayland_buffer;
 use crate::backend::{
     allocator::{
-        dmabuf::AsDmabuf,
+        Buffer,
+        dmabuf::{AsDmabuf, Dmabuf},
         gbm::{GbmBuffer, GbmConvertError},
     },
     drm::{
@@ -34,7 +36,6 @@ pub enum Error {
 pub struct GbmFramebufferExporter<A: AsFd + 'static> {
     gbm: gbm::Device<A>,
     drm_node: Option<DrmNode>,
-    #[cfg_attr(not(feature = "wayland_frontend"), allow(unused))]
     import_node: NodeFilter,
 }
 
@@ -71,6 +72,9 @@ impl<A: AsFd + 'static> ExportFramebuffer<GbmBuffer> for GbmFramebufferExporter<
             #[cfg(feature = "wayland_frontend")]
             ExportBuffer::Wayland(wl_buffer) => {
                 framebuffer_from_wayland_buffer(drm, &self.gbm, wl_buffer, use_opaque)?
+            }
+            ExportBuffer::Dmabuf(dmabuf) => {
+                framebuffer_from_dmabuf(drm, &self.gbm, dmabuf, use_opaque, false).map(Some)?
             }
             ExportBuffer::Allocator(buffer) => {
                 let foreign = self.drm_node.is_none()
@@ -117,6 +121,7 @@ impl<A: AsFd + 'static> ExportFramebuffer<GbmBuffer> for GbmFramebufferExporter<
                 Some(crate::backend::renderer::BufferType::Egl) => true,
                 _ => false,
             },
+            ExportBuffer::Dmabuf(dmabuf) => self.import_node.can_scan_out(dmabuf),
             ExportBuffer::Allocator(_) => true,
         }
     }
@@ -125,6 +130,7 @@ impl<A: AsFd + 'static> ExportFramebuffer<GbmBuffer> for GbmFramebufferExporter<
     #[cfg(not(feature = "wayland_frontend"))]
     fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, GbmBuffer>) -> bool {
         match buffer {
+            ExportBuffer::Dmabuf(dmabuf) => self.import_node.can_scan_out(dmabuf),
             ExportBuffer::Allocator(_) => true,
         }
     }
@@ -139,6 +145,13 @@ pub enum NodeFilter {
     All,
     /// Consider only the specified node a match.
     Node(DrmNode),
+}
+
+impl NodeFilter {
+    /// The layout of a buffer without an explicit modifier is unknown to KMS.
+    fn can_scan_out(&self, dmabuf: &Dmabuf) -> bool {
+        dmabuf.format().modifier != DrmModifier::Invalid && *self == dmabuf.node()
+    }
 }
 
 impl PartialEq<Option<DrmNode>> for NodeFilter {
@@ -163,5 +176,25 @@ impl From<Option<DrmNode>> for NodeFilter {
             Some(node) => Self::Node(node),
             None => Self::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::allocator::{Fourcc, dmabuf::DmabufFlags};
+
+    fn dmabuf(modifier: DrmModifier) -> Dmabuf {
+        let fd = rustix::fs::memfd_create("dmabuf", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let mut builder = Dmabuf::builder((64, 64), Fourcc::Argb8888, modifier, DmabufFlags::empty());
+        builder.add_plane(fd, 0, 256);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn dmabuf_scanout_needs_a_modifier_and_a_matching_node() {
+        assert!(NodeFilter::All.can_scan_out(&dmabuf(DrmModifier::Linear)));
+        assert!(!NodeFilter::All.can_scan_out(&dmabuf(DrmModifier::Invalid)));
+        assert!(!NodeFilter::None.can_scan_out(&dmabuf(DrmModifier::Linear)));
     }
 }

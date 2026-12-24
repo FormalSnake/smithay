@@ -28,6 +28,7 @@ use std::{
 use wayland_server::{Resource, backend::ObjectId};
 
 use crate::{
+    backend::allocator::dmabuf::Dmabuf,
     output::{Output, WeakOutput},
     utils::{Buffer as BufferCoords, Physical, Point, Rectangle, Scale, Transform, user_data::UserDataMap},
 };
@@ -254,6 +255,12 @@ pub enum UnderlyingStorage<'a> {
     /// A wayland buffer
     #[cfg(feature = "wayland_frontend")]
     Wayland(&'a Buffer),
+    /// A dmabuf of the compositor itself
+    ///
+    /// Scan-out puts no fence on the plane for it, so drawing to the buffer has to be finished
+    /// when the element is handed over. Do not draw to it again while [`Dmabuf::is_shared`] says
+    /// that a frame still holds it.
+    Dmabuf(&'a Dmabuf),
     /// A memory backed buffer
     Memory(&'a memory::MemoryBuffer),
     /// A solid color fill
