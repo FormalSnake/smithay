@@ -106,6 +106,8 @@
 //! subsurface role, which is identified by the string `"subsurface"`.
 
 mod cache;
+#[cfg(test)]
+mod client_tests;
 mod handlers;
 mod transaction;
 mod tree;
