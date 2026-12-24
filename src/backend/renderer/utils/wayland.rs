@@ -200,7 +200,8 @@ impl RendererSurfaceState {
             let buffer_damage = attrs.damage.drain(..).flat_map(|dmg| {
                 match dmg {
                     Damage::Buffer(rect) => rect,
-                    Damage::Surface(rect) => surface_view.rect_to_local(rect).to_i32_up().to_buffer(
+                    Damage::Surface(rect) => surface_to_buffer(
+                        surface_view.rect_to_local(rect).to_i32_up(),
                         self.buffer_scale,
                         self.buffer_transform,
                         &surface_size,
@@ -683,4 +684,82 @@ where
     }
 
     Ok(Some(render_damage))
+}
+
+/// Where a part of a surface is in its buffer.
+///
+/// `wl_surface.set_buffer_transform` says how the buffer was turned to get its content, so the way from the surface to the
+/// buffer is the inverse of the one [`Rectangle::to_buffer`] takes.
+fn surface_to_buffer(
+    rect: Rectangle<i32, Logical>,
+    scale: i32,
+    transform: Transform,
+    surface: &Size<i32, Logical>,
+) -> Rectangle<i32, BufferCoord> {
+    rect.to_buffer(scale, transform.invert(), surface)
+}
+
+/// Where a part of a buffer is in its surface, the inverse of [`surface_to_buffer`].
+pub(crate) fn buffer_to_surface(
+    rect: Rectangle<f64, BufferCoord>,
+    scale: f64,
+    transform: Transform,
+    buffer: &Size<f64, BufferCoord>,
+) -> Rectangle<f64, Logical> {
+    // Flipped and turned by a quarter is its own inverse, which is what `Rectangle::to_logical` does already.
+    let transform = if transform.flipped() {
+        transform
+    } else {
+        transform.invert()
+    };
+    rect.to_logical(scale, transform, buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pixel of a buffer that a pixel of the surface comes from, by the words of `wl_output.transform`.
+    fn pixel(transform: Transform, (x, y): (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
+        let (right, bottom) = (w - 1 - x, h - 1 - y);
+        match transform {
+            Transform::Normal => (x, y),
+            Transform::_90 => (y, right),
+            Transform::_180 => (right, bottom),
+            Transform::_270 => (bottom, x),
+            Transform::Flipped => (right, y),
+            Transform::Flipped90 => (y, x),
+            Transform::Flipped180 => (x, bottom),
+            Transform::Flipped270 => (bottom, right),
+        }
+    }
+
+    #[test]
+    fn damage_of_a_turned_buffer_is_where_the_surface_shows_it() {
+        let surface = Size::<i32, Logical>::from((7, 5));
+        for transform in [
+            Transform::Normal,
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped90,
+            Transform::Flipped180,
+            Transform::Flipped270,
+        ] {
+            for scale in [1, 2] {
+                for (x, y) in (0..7).flat_map(|x| (0..5).map(move |y| (x, y))) {
+                    let rect = Rectangle::new((x, y).into(), (1, 1).into());
+                    let damage = surface_to_buffer(rect, scale, transform, &surface);
+                    let (bx, by) = pixel(transform, (x, y), (7, 5));
+                    let expected = Rectangle::new((bx * scale, by * scale).into(), (scale, scale).into());
+                    assert_eq!(damage, expected, "{transform:?} at {x},{y}");
+
+                    let buffer = surface.to_buffer(scale, transform).to_f64();
+                    let back = buffer_to_surface(damage.to_f64(), scale as f64, transform, &buffer);
+                    assert_eq!(back, rect.to_f64(), "{transform:?} at {x},{y} and back");
+                }
+            }
+        }
+    }
 }
