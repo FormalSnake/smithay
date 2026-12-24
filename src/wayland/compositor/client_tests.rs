@@ -12,13 +12,26 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output::Transform, wl_registry, wl_shm,
-        wl_shm_pool::WlShmPool, wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface,
+        wl_buffer::{Event as ClientBufferEvent, WlBuffer},
+        wl_compositor::WlCompositor,
+        wl_output::Transform,
+        wl_registry, wl_shm,
+        wl_shm_pool::WlShmPool,
+        wl_subcompositor::WlSubcompositor,
+        wl_subsurface::WlSubsurface,
         wl_surface::WlSurface as ClientSurface,
     },
 };
 use wayland_protocols::{
     wp::{
+        commit_timing::v1::client::{
+            wp_commit_timer_v1::{self, WpCommitTimerV1},
+            wp_commit_timing_manager_v1::{self, WpCommitTimingManagerV1},
+        },
+        fifo::v1::client::{
+            wp_fifo_manager_v1::{self, WpFifoManagerV1},
+            wp_fifo_v1::WpFifoV1,
+        },
         fractional_scale::v1::client::{
             wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
             wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -34,7 +47,7 @@ use wayland_protocols::{
     },
 };
 use wayland_server::{
-    Client, Display, Resource,
+    Client, Display,
     backend::{ClientData, ClientId, DisconnectReason},
     protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
 };
@@ -49,6 +62,8 @@ use crate::{
     utils::{Buffer, Logical, Point, Rectangle, Serial, Size},
     wayland::{
         buffer::BufferHandler,
+        commit_timing::CommitTimingManagerState,
+        fifo::FifoManagerState,
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState},
         pointer_constraints::PointerConstraintsHandler,
         shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState},
@@ -128,7 +143,26 @@ impl XdgShellHandler for Server {
 
 crate::delegate_dispatch2!(Server);
 
-struct App;
+#[derive(Default)]
+struct App {
+    /// Buffers the server is done with.
+    released: Vec<WlBuffer>,
+}
+
+impl Dispatch<WlBuffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        buffer: &WlBuffer,
+        event: ClientBufferEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ClientBufferEvent::Release = event {
+            app.released.push(buffer.clone());
+        }
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
     fn event(
@@ -142,7 +176,6 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
     }
 }
 
-delegate_noop!(App: ignore WlBuffer);
 delegate_noop!(App: ignore WlCompositor);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore WlShmPool);
@@ -152,11 +185,16 @@ delegate_noop!(App: ignore ClientSurface);
 delegate_noop!(App: ignore WpFractionalScaleManagerV1);
 delegate_noop!(App: ignore WpFractionalScaleV1);
 delegate_noop!(App: ignore WpViewport);
+delegate_noop!(App: ignore WpFifoManagerV1);
+delegate_noop!(App: ignore WpFifoV1);
+delegate_noop!(App: ignore WpCommitTimingManagerV1);
+delegate_noop!(App: ignore WpCommitTimerV1);
 delegate_noop!(App: ignore WpViewporter);
 delegate_noop!(App: ignore XdgPositioner);
 delegate_noop!(App: ignore XdgWmBase);
 
 struct Fixture {
+    client: Client,
     display: Display<Server>,
     server: Server,
     connection: Connection,
@@ -167,6 +205,8 @@ struct Fixture {
     shell: XdgWmBase,
     shm: wl_shm::WlShm,
     viewporter: WpViewporter,
+    fifo: WpFifoManagerV1,
+    timing: WpCommitTimingManagerV1,
 }
 
 impl Fixture {
@@ -183,9 +223,11 @@ impl Fixture {
         };
         ViewporterState::new::<Server>(&dh);
         FractionalScaleManagerState::new::<Server>(&dh);
+        FifoManagerState::new::<Server>(&dh);
+        CommitTimingManagerState::new::<Server>(&dh);
 
         let (ours, theirs) = UnixStream::pair().unwrap();
-        display
+        let client = display
             .handle()
             .insert_client(ours, Arc::new(ServerClientData::default()))
             .unwrap();
@@ -208,6 +250,9 @@ impl Fixture {
             shell: globals.bind(&qh, 1..=1, ()).unwrap(),
             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
             viewporter: globals.bind(&qh, 1..=1, ()).unwrap(),
+            fifo: globals.bind(&qh, 1..=1, ()).unwrap(),
+            timing: globals.bind(&qh, 1..=1, ()).unwrap(),
+            client,
             display,
             server,
             connection,
@@ -222,14 +267,21 @@ impl Fixture {
         self.display.flush_clients().unwrap();
     }
 
-    /// The error the server ended the client with: its code and the interface of the object it is of.
-    fn error(&mut self) -> Option<(u32, String)> {
+    /// What the server said since the last time.
+    fn heard(&mut self) -> App {
         self.sync();
         if let Some(guard) = self.queue.prepare_read() {
             // Nothing to read is not an error here.
             let _ = guard.read();
         }
-        let _ = self.queue.dispatch_pending(&mut App);
+        let mut app = App::default();
+        let _ = self.queue.dispatch_pending(&mut app);
+        app
+    }
+
+    /// The error the server ended the client with: its code and the interface of the object it is of.
+    fn error(&mut self) -> Option<(u32, String)> {
+        self.heard();
         self.connection
             .protocol_error()
             .map(|error| (error.code, error.object_interface))
@@ -307,8 +359,7 @@ impl Fixture {
 
     fn release(&mut self, block: Block) {
         block.0.store(true, Ordering::Relaxed);
-        let client = self.server.surfaces[0].client().unwrap();
-        let state = &client.get_data::<ServerClientData>().unwrap().0;
+        let state = &self.client.get_data::<ServerClientData>().unwrap().0;
         state.blocker_cleared(&mut self.server, &self.display.handle());
     }
 
@@ -615,4 +666,64 @@ fn a_viewport_and_damage_of_a_turned_buffer() {
         surface.destroy();
         (element.unwrap().unwrap(), commit)
     });
+}
+
+#[test]
+fn a_surface_that_goes_gives_back_the_buffers_of_its_held_commits() {
+    let mut f = Fixture::new();
+    let surface = f.surface();
+    let buffers = [(4, 2), (6, 2), (8, 2)].map(|size| f.buffer(size));
+    let commit = |buffer| {
+        surface.attach(Some(buffer), 0, 0);
+        surface.commit();
+    };
+    commit(&buffers[0]);
+    let block = f.block(0);
+    commit(&buffers[1]);
+    commit(&buffers[2]);
+    assert!(f.heard().released.is_empty());
+    let held = |f: &Fixture| f.client.get_data::<ServerClientData>().unwrap().0.held_commits();
+    assert_eq!(held(&f), 2);
+
+    surface.destroy();
+    assert_eq!(f.heard().released.len(), 3);
+    f.release(block);
+    assert_eq!(held(&f), 0);
+}
+
+#[test]
+fn a_second_fifo_or_timer_is_an_error_of_its_manager() {
+    let mut f = Fixture::new();
+    let (surface, qh) = (f.surface(), f.queue.handle());
+    f.fifo.get_fifo(&surface, &qh, ()).destroy();
+    f.fifo.get_fifo(&surface, &qh, ());
+    assert_eq!(f.error(), None);
+    f.fifo.get_fifo(&surface, &qh, ());
+    let interface = WpFifoManagerV1::interface().name.to_string();
+    assert_eq!(
+        f.error(),
+        Some((wp_fifo_manager_v1::Error::AlreadyExists as u32, interface))
+    );
+
+    let mut f = Fixture::new();
+    let (surface, qh) = (f.surface(), f.queue.handle());
+    f.timing.get_timer(&surface, &qh, ());
+    f.timing.get_timer(&surface, &qh, ());
+    let interface = WpCommitTimingManagerV1::interface().name.to_string();
+    let code = wp_commit_timing_manager_v1::Error::CommitTimerExists as u32;
+    assert_eq!(f.error(), Some((code, interface)));
+}
+
+#[test]
+fn a_timestamp_has_less_than_a_second_of_nanoseconds() {
+    let mut f = Fixture::new();
+    let surface = f.surface();
+    let timer = f.timing.get_timer(&surface, &f.queue.handle(), ());
+    timer.set_timestamp(0, 1, 999_999_999);
+    surface.commit();
+    assert_eq!(f.error(), None);
+    timer.set_timestamp(0, 1, 1_000_000_000);
+    let interface = WpCommitTimerV1::interface().name.to_string();
+    let code = wp_commit_timer_v1::Error::InvalidTimestamp as u32;
+    assert_eq!(f.error(), Some((code, interface)));
 }
