@@ -6,6 +6,7 @@ use super::device::SelectionDevice;
 use super::offer::{OfferReplySource, SelectionOffer};
 use super::source::{CompositorSelectionProvider, SelectionSourceProvider};
 use super::{SelectionHandler, SelectionTarget};
+use crate::utils::{SERIAL_COUNTER, Serial};
 
 /// Seat data used to handle regular selection operations.
 ///
@@ -14,10 +15,13 @@ pub(crate) struct SeatData<U: Clone + Sync + Send + 'static> {
     known_devices: Vec<SelectionDevice>,
     clipboard_selection: Option<OfferReplySource<U>>,
     clipboard_selection_focus: Option<Client>,
+    /// When something was put on it last, among the serials of input.
+    clipboard_since: Option<Serial>,
     /// The focused client was offered something in place of the clipboard selection.
     clipboard_paste: bool,
     primary_selection: Option<OfferReplySource<U>>,
     primary_selection_focus: Option<Client>,
+    primary_since: Option<Serial>,
 }
 
 impl<U: Clone + Send + Sync + 'static> SeatData<U> {
@@ -74,6 +78,9 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                 Some(OfferReplySource::Client(new_source)) if new_source == source => return,
                 _ => source.cancel(),
             }
+        }
+        if new_selection.is_some() {
+            self.clipboard_since = Some(SERIAL_COUNTER.next_serial());
         }
         self.clipboard_selection = new_selection;
         self.clipboard_paste = false;
@@ -151,8 +158,28 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                 _ => source.cancel(),
             }
         }
+        if new_selection.is_some() {
+            self.primary_since = Some(SERIAL_COUNTER.next_serial());
+        }
         self.primary_selection = new_selection;
         self.send_selection::<D>(dh, SelectionTarget::Primary, None, true)
+    }
+
+    /// Whether nothing was selected since the input with this serial.
+    pub fn is_newest(&self, ty: SelectionTarget, serial: Serial) -> bool {
+        let since = match ty {
+            SelectionTarget::Clipboard => self.clipboard_since,
+            SelectionTarget::Primary => self.primary_since,
+        };
+        since.is_none_or(|since| since < serial)
+    }
+
+    /// Say that the current selection was asked for by an earlier input, so that a later one still replaces it.
+    pub fn set_since(&mut self, ty: SelectionTarget, serial: Serial) {
+        match ty {
+            SelectionTarget::Clipboard => self.clipboard_since = Some(serial),
+            SelectionTarget::Primary => self.primary_since = Some(serial),
+        }
     }
 
     /// Get the current selection which will be used as a clipboard selection.
@@ -273,9 +300,11 @@ impl<U: Clone + Send + Sync + 'static> Default for SeatData<U> {
             known_devices: Vec::new(),
             clipboard_selection: None,
             clipboard_selection_focus: None,
+            clipboard_since: None,
             clipboard_paste: false,
             primary_selection: None,
             primary_selection_focus: None,
+            primary_since: None,
         }
     }
 }

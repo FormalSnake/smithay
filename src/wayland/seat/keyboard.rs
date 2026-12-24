@@ -10,7 +10,7 @@ use wayland_server::{
     },
 };
 
-use super::WaylandFocus;
+use super::{SentInput, WaylandFocus};
 use crate::{
     backend::input::{InputTime, KeyState, Keycode},
     input::{
@@ -109,6 +109,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 /// User data for keyboard
 pub struct KeyboardUserData<D: SeatHandler> {
     pub(crate) arc: Weak<KbdRc<D>>,
+    pub(crate) sent: SentInput,
 }
 
 impl<D: SeatHandler> fmt::Debug for KeyboardUserData<D> {
@@ -298,6 +299,7 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
         time: InputTime,
     ) {
         for_each_focused_kbds(seat, self, |kbd| {
+            kbd.data::<KeyboardUserData<D>>().unwrap().sent.note(serial);
             kbd.key(
                 serial.into(),
                 time.millis(),
@@ -318,6 +320,7 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
         for_each_focused_kbds(seat, self, |kbd| {
             // Older clients repeat keys themselves
             if kbd.version() >= 10 {
+                kbd.data::<KeyboardUserData<D>>().unwrap().sent.note(serial);
                 kbd.key(
                     serial.into(),
                     time.millis(),

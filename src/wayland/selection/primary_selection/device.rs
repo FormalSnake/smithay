@@ -8,6 +8,7 @@ use wayland_server::{Client, DataInit, DisplayHandle, Resource, protocol::wl_sea
 
 use crate::{
     input::{Seat, SeatHandler},
+    utils::Serial,
     wayland::{
         Dispatch2,
         seat::WaylandFocus,
@@ -52,20 +53,26 @@ where
         };
 
         match request {
-            primary_device::Request::SetSelection { source, .. } => {
-                let seat_data = match seat.get_keyboard() {
-                    Some(keyboard) if keyboard.client_of_object_has_focus(&resource.id()) => seat
-                        .user_data()
-                        .get::<RefCell<SeatData<D::SelectionUserData>>>()
-                        .unwrap(),
-                    _ => {
-                        debug!(
-                            client = ?client,
-                            "denying setting selection by a non-focused client"
-                        );
-                        return;
-                    }
-                };
+            primary_device::Request::SetSelection { source, serial } => {
+                let serial = Serial::from(serial);
+                let seat_data = seat
+                    .user_data()
+                    .get::<RefCell<SeatData<D::SelectionUserData>>>()
+                    .unwrap();
+                let focused = seat
+                    .get_keyboard()
+                    .is_some_and(|keyboard| keyboard.client_of_object_has_focus(&resource.id()));
+                // A client may need a while to answer the input that asks it to copy, and have lost the focus by then.
+                let late = !focused
+                    && seat.has_sent_input(client, serial)
+                    && seat_data.borrow().is_newest(SelectionTarget::Primary, serial);
+                if !focused && !late {
+                    debug!(
+                        client = ?client,
+                        "denying setting selection by a non-focused client"
+                    );
+                    return;
+                }
 
                 // NOTE: While protocol states that selection shouldn't be used more than once,
                 // no-one enforces it, thus we have clients around that do so and crashing them
@@ -85,10 +92,11 @@ where
                     seat.clone(),
                 );
 
-                // The client has kbd focus, it can set the selection
-                seat_data
-                    .borrow_mut()
-                    .set_primary_selection::<D>(dh, source.map(OfferReplySource::Client));
+                let mut seat_data = seat_data.borrow_mut();
+                seat_data.set_primary_selection::<D>(dh, source.map(OfferReplySource::Client));
+                if late {
+                    seat_data.set_since(SelectionTarget::Primary, serial);
+                }
             }
             primary_device::Request::Destroy => seat
                 .user_data()

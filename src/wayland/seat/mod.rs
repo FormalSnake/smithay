@@ -74,14 +74,16 @@ mod touch;
 
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     fmt,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicU32, Ordering},
     },
 };
 
 use crate::input::{Inner, Seat, SeatHandler, SeatRc, SeatState};
+use crate::utils::Serial;
 use crate::wayland::{Dispatch2, GlobalDispatch2};
 
 pub use self::{
@@ -103,6 +105,27 @@ use wayland_server::{
 };
 
 use super::compositor::CompositorHandler;
+
+/// How many input events an object remembers. An app that copies something answers with the serial of one of the latest.
+const REMEMBERED_INPUT: usize = 64;
+
+/// The serials of the latest keys, buttons or touches an object of a client was sent.
+#[derive(Debug, Default)]
+pub(crate) struct SentInput(Mutex<VecDeque<Serial>>);
+
+impl SentInput {
+    fn note(&self, serial: Serial) {
+        let mut serials = self.0.lock().unwrap();
+        if serials.len() == REMEMBERED_INPUT {
+            serials.pop_front();
+        }
+        serials.push_back(serial);
+    }
+
+    fn contains(&self, serial: Serial) -> bool {
+        self.0.lock().unwrap().contains(&serial)
+    }
+}
 
 /// Focused objects that *might* have an underlying wl_surface.
 pub trait WaylandFocus {
@@ -230,6 +253,36 @@ impl<D: SeatHandler + 'static> Seat<D> {
     }
 }
 
+impl<D: SeatHandler + 'static> Seat<D>
+where
+    <D as SeatHandler>::KeyboardFocus: WaylandFocus,
+{
+    /// Whether a client was sent a key, a button or a touch with this serial, and not long ago.
+    pub(crate) fn has_sent_input(&self, client: &Client, serial: Serial) -> bool {
+        let key = |kbd: WlKeyboard| {
+            kbd.data::<KeyboardUserData<D>>()
+                .is_some_and(|data| data.sent.contains(serial))
+        };
+        let button = |ptr: WlPointer| {
+            ptr.data::<PointerUserData<D>>()
+                .is_some_and(|data| data.sent.contains(serial))
+        };
+        let touch = |touch: WlTouch| {
+            touch
+                .data::<TouchUserData<D>>()
+                .is_some_and(|data| data.sent.contains(serial))
+        };
+        self.get_keyboard()
+            .is_some_and(|handle| handle.client_keyboards(client).any(key))
+            || self
+                .get_pointer()
+                .is_some_and(|handle| handle.client_pointers(client).any(button))
+            || self
+                .get_touch()
+                .is_some_and(|handle| handle.client_touch(client).any(touch))
+    }
+}
+
 /// User data for seat
 pub struct SeatUserData<D: SeatHandler> {
     arc: Weak<SeatRc<D>>,
@@ -288,6 +341,7 @@ where
                             .as_ref()
                             .map_or_else(Weak::new, |h| Arc::downgrade(&h.arc)),
                         client_scale,
+                        sent: SentInput::default(),
                     },
                 );
 
@@ -315,6 +369,7 @@ where
                         arc: kbd_handle
                             .as_ref()
                             .map_or_else(Weak::new, |h| Arc::downgrade(&h.arc)),
+                        sent: SentInput::default(),
                     },
                 );
 
@@ -349,6 +404,7 @@ where
                             .as_ref()
                             .map_or_else(Weak::new, |h| Arc::downgrade(&h.arc)),
                         client_scale,
+                        sent: SentInput::default(),
                     },
                 );
 

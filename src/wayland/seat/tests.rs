@@ -1,11 +1,14 @@
-//! What clients see of injected text and of a cancelled touch.
+//! What clients see of injected text and of a cancelled touch, and which of them can copy.
 
 use std::{os::unix::net::UnixStream, sync::Arc};
 
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
+    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_surface, wl_touch},
+    protocol::{
+        wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
+        wl_registry, wl_seat, wl_surface, wl_touch,
+    },
 };
 use wayland_server::{
     Client, Display,
@@ -14,19 +17,19 @@ use wayland_server::{
 };
 
 use crate::{
-    backend::input::InputTime,
+    backend::input::{InputTime, KeyState},
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DnDGrab, DndGrabHandler},
-        keyboard::{Keysym, XkbConfig},
+        keyboard::{FilterResult, Keysym, XkbConfig},
         touch::{DownEvent, GrabStartData, MotionEvent, UpEvent},
     },
-    utils::SERIAL_COUNTER,
+    utils::{SERIAL_COUNTER, Serial},
     wayland::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         pointer_constraints::PointerConstraintsHandler,
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
         },
         text_input::TextInputActivation,
@@ -45,6 +48,8 @@ struct Server {
     seat_state: SeatState<Self>,
     data_device: DataDeviceState,
     surfaces: Vec<WlSurface>,
+    /// What was copied, by the first type of each.
+    copied: Vec<String>,
 }
 
 impl CompositorHandler for Server {
@@ -71,6 +76,10 @@ impl SeatHandler for Server {
 
 impl SelectionHandler for Server {
     type SelectionUserData = ();
+    fn new_selection(&mut self, _: SelectionTarget, source: Option<SelectionSource>, _: Seat<Self>) {
+        self.copied
+            .extend(source.and_then(|source| source.mime_types().into_iter().next()));
+    }
 }
 
 impl DataDeviceHandler for Server {
@@ -142,6 +151,25 @@ impl Dispatch<wl_touch::WlTouch, ()> for App {
     }
 }
 
+impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        _: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(App: ignore wl_data_offer::WlDataOffer);
+delegate_noop!(App: ignore wl_data_source::WlDataSource);
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_seat::WlSeat);
@@ -149,6 +177,10 @@ delegate_noop!(App: ignore wl_seat::WlSeat);
 struct Peer {
     connection: Connection,
     queue: EventQueue<App>,
+    data: (
+        wl_data_device_manager::WlDataDeviceManager,
+        wl_data_device::WlDataDevice,
+    ),
     app: App,
 }
 
@@ -169,6 +201,7 @@ impl Fixture {
             seat_state: SeatState::new(),
             data_device: DataDeviceState::new::<Server>(&dh),
             surfaces: Vec::new(),
+            copied: Vec::new(),
         };
         let mut seat = server.seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(XkbConfig::default(), 600, 25).unwrap();
@@ -205,9 +238,12 @@ impl Fixture {
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
         seat.get_keyboard(&qh, ());
         seat.get_touch(&qh, ());
+        let manager: wl_data_device_manager::WlDataDeviceManager = globals.bind(&qh, 1..=3, ()).unwrap();
+        let device = manager.get_data_device(&seat, &qh, ());
         self.peers.push(Peer {
             connection,
             queue,
+            data: (manager, device),
             app: App::default(),
         });
         self.roundtrip();
@@ -232,6 +268,113 @@ impl Fixture {
     fn events(&mut self, peer: usize) -> Vec<&'static str> {
         std::mem::take(&mut self.peers[peer].app.0)
     }
+}
+
+impl Fixture {
+    fn focus(&mut self, peer: usize) {
+        let surface = self.server.surfaces[peer].clone();
+        let keyboard = self.seat.get_keyboard().unwrap();
+        keyboard.set_focus(&mut self.server, Some(surface), SERIAL_COUNTER.next_serial());
+    }
+
+    /// The serial that the client with the keyboard is told with a key.
+    fn press(&mut self) -> Serial {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let mut last = None;
+        for state in [KeyState::Released, KeyState::Pressed] {
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.input::<(), _>(
+                &mut self.server,
+                54u32.into(),
+                state,
+                serial,
+                InputTime::now(),
+                |_, _, _| FilterResult::Forward,
+            );
+            last = Some(serial);
+        }
+        last.unwrap()
+    }
+
+    fn copy(&mut self, peer: usize, what: &str, serial: Serial) {
+        let Peer { queue, data, .. } = &self.peers[peer];
+        let source = data.0.create_data_source(&queue.handle(), ());
+        source.offer(what.into());
+        data.1.set_selection(Some(&source), serial.into());
+        self.roundtrip();
+    }
+}
+
+#[test]
+fn a_client_that_lost_the_keyboard_still_copies_what_it_was_asked_to() {
+    let mut f = Fixture::new();
+    f.focus(0);
+    let asked = f.press();
+    f.focus(1);
+    f.copy(0, "late", asked);
+    assert_eq!(f.server.copied, ["late"]);
+    // Once for each time.
+    f.copy(0, "again", asked);
+    assert_eq!(f.server.copied, ["late"]);
+}
+
+#[test]
+fn a_finger_asks_as_well_as_a_key() {
+    let mut f = Fixture::new();
+    f.focus(1);
+    let touch = f.seat.get_touch().unwrap();
+    let focus = Some((f.server.surfaces[0].clone(), (0., 0.).into()));
+    let serial = SERIAL_COUNTER.next_serial();
+    let down = DownEvent {
+        slot: Some(0).into(),
+        location: (5., 5.).into(),
+        serial,
+        time: InputTime::now(),
+    };
+    touch.down(&mut f.server, focus, &down);
+    f.copy(0, "touched", serial);
+    assert_eq!(f.server.copied, ["touched"]);
+}
+
+#[test]
+fn a_late_copy_does_not_replace_a_newer_one() {
+    let mut f = Fixture::new();
+    f.focus(0);
+    let first = f.press();
+    f.focus(1);
+    let second = f.press();
+    f.copy(1, "newer", second);
+    f.copy(0, "older", first);
+    assert_eq!(f.server.copied, ["newer"]);
+
+    // Two that are both late: the order of the keys counts.
+    let mut f = Fixture::new();
+    f.focus(0);
+    let first = f.press();
+    f.focus(1);
+    let second = f.press();
+    f.focus(0);
+    let third = f.press();
+    f.focus(1);
+    f.copy(0, "first", first);
+    f.focus(0);
+    f.copy(1, "second", second);
+    f.focus(1);
+    f.copy(0, "third", third);
+    f.focus(0);
+    f.copy(1, "second again", second);
+    assert_eq!(f.server.copied, ["first", "second", "third"]);
+}
+
+#[test]
+fn a_client_without_the_keyboard_copies_nothing_with_a_serial_that_is_not_its_own() {
+    let mut f = Fixture::new();
+    f.focus(1);
+    let theirs = f.press();
+    for serial in [theirs, Serial::from(0), SERIAL_COUNTER.next_serial()] {
+        f.copy(0, "sneaky", serial);
+    }
+    assert!(f.server.copied.is_empty());
 }
 
 #[test]

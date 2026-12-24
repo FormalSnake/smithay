@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-use super::{SeatHandler, WaylandFocus};
+use super::{SeatHandler, SentInput, WaylandFocus};
 
 // Use to accumulate discrete values for `wl_pointer` < 8
 #[derive(Default)]
@@ -130,8 +130,9 @@ impl WlPointerHandle {
         })
     }
 
-    fn button(&self, surface: &WlSurface, event: &ButtonEvent) {
+    fn button<D: SeatHandler + 'static>(&self, surface: &WlSurface, event: &ButtonEvent) {
         self.for_each_focused_pointer(surface, |ptr| {
+            ptr.data::<PointerUserData<D>>().unwrap().sent.note(event.serial);
             ptr.button(
                 event.serial.into(),
                 event.time.millis(),
@@ -319,7 +320,7 @@ where
 
     fn button(&self, seat: &Seat<D>, _data: &mut D, event: &ButtonEvent) {
         if let Some(pointer) = seat.get_pointer() {
-            pointer.arc.wl_pointer.button(self, event);
+            pointer.arc.wl_pointer.button::<D>(self, event);
         }
     }
 
@@ -410,6 +411,7 @@ where
 pub struct PointerUserData<D: SeatHandler> {
     pub(crate) arc: std::sync::Weak<PointerRc<D>>,
     pub(crate) client_scale: Arc<AtomicF64>,
+    pub(crate) sent: SentInput,
 }
 
 impl<D> Dispatch2<WlPointer, D> for PointerUserData<D>

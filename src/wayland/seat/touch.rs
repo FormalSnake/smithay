@@ -7,7 +7,7 @@ use wayland_server::{
     protocol::wl_touch::{self, WlTouch},
 };
 
-use super::SeatHandler;
+use super::{SeatHandler, SentInput};
 use crate::wayland::Dispatch2;
 use crate::wayland::compositor::CompositorHandler;
 use crate::wayland::seat::wl_surface::WlSurface;
@@ -47,6 +47,7 @@ where
                             let client_scale = data.client_scale.load(Ordering::Acquire);
                             let location = (state.location - *location).to_client(client_scale);
 
+                            data.sent.note(serial);
                             touch.down(
                                 serial.into(),
                                 time,
@@ -133,11 +134,9 @@ where
         }
 
         for_each_focused_touch(seat, self, |touch| {
-            let client_scale = touch
-                .data::<TouchUserData<D>>()
-                .unwrap()
-                .client_scale
-                .load(Ordering::Acquire);
+            let data = touch.data::<TouchUserData<D>>().unwrap();
+            data.sent.note(serial);
+            let client_scale = data.client_scale.load(Ordering::Acquire);
             let location = event.location.to_client(client_scale);
             touch.down(
                 serial.into(),
@@ -154,6 +153,7 @@ where
         let serial = event.serial;
         let slot = event.slot;
         for_each_focused_touch(seat, self, |touch| {
+            touch.data::<TouchUserData<D>>().unwrap().sent.note(serial);
             touch.up(serial.into(), event.time.millis(), slot.into());
         });
 
@@ -220,6 +220,7 @@ where
 pub struct TouchUserData<D: SeatHandler> {
     pub(crate) arc: Weak<TouchRc<D>>,
     pub(crate) client_scale: Arc<AtomicF64>,
+    pub(crate) sent: SentInput,
 }
 
 impl<D> Dispatch2<WlTouch, D> for TouchUserData<D>
