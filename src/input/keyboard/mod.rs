@@ -1625,8 +1625,9 @@ where
     /// focused, and fall back to this for clients that aren't (terminals, games, ...).
     ///
     /// Builds a throwaway keymap that binds each keysym to its own spare keycode at base level
-    /// (so no modifiers are ever needed), hands that keymap to clients, taps each keycode on the
-    /// focused client, then restores the seat keymap. The compositor's own seat xkb state is
+    /// (so no modifiers are ever needed), hands that keymap to the focused client, taps each keycode
+    /// on it, then restores the seat keymap. Other clients see nothing of this: Xwayland drops the
+    /// keycodes an X11 client has bound at every keymap it gets. The compositor's own seat xkb state is
     /// **never** touched, so shortcut handling and physical-keyboard state are unaffected.
     /// `modifiers(0)` accompanies the injection keymap so any modifier the seat currently holds
     /// (e.g. a physically-held Shift) doesn't alter the injected characters.
@@ -1679,16 +1680,13 @@ where
 
         let seat = self.get_seat(data);
         let mut guard = self.arc.internal.lock().unwrap();
-        if guard.focus.is_none() {
-            return;
-        }
         let seat_mods = guard.mods_state;
 
         // Switch the focused client to the injection keymap (with no modifiers), then tap keys.
-        {
-            let focus = guard.focus.as_mut().map(|(focus, _)| focus);
-            self.send_keymap(data, &focus, &injection_keymap, ModifiersState::default());
-        }
+        let Some((focus, _)) = guard.focus.as_mut() else {
+            return;
+        };
+        self.send_focused_keymap(&seat, data, focus, &injection_keymap, ModifiersState::default());
         for keycode in codes {
             let press = SERIAL_COUNTER.next_serial();
             let release = SERIAL_COUNTER.next_serial();
@@ -1706,9 +1704,38 @@ where
         }
 
         // Restore the seat keymap (and the seat's real modifier state) to the client.
-        let seat_keymap = self.arc.keymap.lock().unwrap();
-        let focus = guard.focus.as_mut().map(|(focus, _)| focus);
-        self.send_keymap(data, &focus, &seat_keymap, seat_mods);
+        let seat_keymap = self.keymap_file();
+        if let Some((focus, _)) = guard.focus.as_mut() {
+            self.send_focused_keymap(&seat, data, focus, &seat_keymap, seat_mods);
+        }
+    }
+
+    /// Send a keymap and modifiers to the keyboards of the focused client only.
+    ///
+    /// `active_keymap` is what all clients have, so the caller has to send that one again.
+    fn send_focused_keymap(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        focus: &mut <D as SeatHandler>::KeyboardFocus,
+        keymap_file: &KeymapFile,
+        mods: ModifiersState,
+    ) {
+        use crate::wayland::seat::WaylandFocus;
+        use wayland_server::Resource;
+
+        for kbd in &*self.arc.known_kbds.lock().unwrap() {
+            let Ok(kbd) = kbd.upgrade() else {
+                continue;
+            };
+            if !focus.same_client_as(&kbd.id()) {
+                continue;
+            }
+            if let Err(err) = keymap_file.send(&kbd) {
+                tracing::warn!(?err, "Failed to send keymap to client");
+            }
+        }
+        focus.modifiers(seat, data, mods, SERIAL_COUNTER.next_serial());
     }
 }
 

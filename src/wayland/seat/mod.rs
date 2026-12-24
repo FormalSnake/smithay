@@ -68,6 +68,8 @@
 
 pub(crate) mod keyboard;
 pub(crate) mod pointer;
+#[cfg(test)]
+mod tests;
 mod touch;
 
 use std::{
