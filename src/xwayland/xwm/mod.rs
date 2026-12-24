@@ -1084,6 +1084,14 @@ impl X11Wm {
         self.id
     }
 
+    /// The window manager's connection to the X server, for requests [`X11Wm`] has no call for
+    ///
+    /// Its events and errors go to [`X11Wm`], so only the replies of your own requests can be
+    /// read here. Waiting for one blocks until the server answers.
+    pub fn connection(&self) -> &RustConnection {
+        &self.conn
+    }
+
     /// Whether or not the XSYNC extension is present
     ///
     /// This can be used to tell if the `_NET_WM_SYNC_REQUEST` protocol can be used.
