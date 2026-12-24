@@ -61,6 +61,20 @@ impl TextInput {
     }
 }
 
+/// What a client said about its enabled text field, as of its last commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextField {
+    /// The focused surface the field is in.
+    pub surface: WlSurface,
+    /// The area around the caret in coordinates of `surface`, or `None` for a client that never
+    /// said where it is.
+    pub cursor_rectangle: Option<Rectangle<i32, Logical>>,
+    /// Hints on the content, such as that it is sensitive or multi-line.
+    pub content_hint: ContentHint,
+    /// The kind of content, such as a password or a number.
+    pub content_purpose: ContentPurpose,
+}
+
 /// Handle to text input instances
 #[derive(Default, Debug, Clone)]
 pub struct TextInputHandle {
@@ -74,6 +88,8 @@ impl TextInputHandle {
             instance: instance.clone(),
             serial: 0,
             pending_state: Default::default(),
+            cursor_rectangle: None,
+            content_type: None,
         });
     }
 
@@ -150,6 +166,30 @@ impl TextInputHandle {
     /// (see [`set_compositor_input_method`](Self::set_compositor_input_method)).
     pub fn compositor_input_method(&self) -> bool {
         self.inner.lock().unwrap().compositor_input_method
+    }
+
+    /// The text field that is enabled on the focused surface, if there is one.
+    ///
+    /// Known while an input method is bound or the compositor is one (see
+    /// [`set_compositor_input_method`](Self::set_compositor_input_method)), so a compositor can
+    /// open its own popup at the caret. [`TextInputActivation`] tells when a field is enabled
+    /// and disabled; a focus change ends it without a call there.
+    pub fn text_field(&self) -> Option<TextField> {
+        let inner = self.inner.lock().unwrap();
+        let surface = inner.focus.as_ref().filter(|surface| surface.is_alive())?;
+        let active_id = inner.active_text_input_id.as_ref()?;
+        let instance = inner.instances.iter().find(|instance| {
+            instance.instance.id() == *active_id && active_id.same_client_as(&surface.id())
+        })?;
+        let (content_hint, content_purpose) = instance
+            .content_type
+            .unwrap_or((ContentHint::None, ContentPurpose::Normal));
+        Some(TextField {
+            surface: surface.clone(),
+            cursor_rectangle: instance.cursor_rectangle,
+            content_hint,
+            content_purpose,
+        })
     }
 
     /// The `discard_state` is used when the input-method signaled that
@@ -252,19 +292,16 @@ where
         };
 
         let mut guard = self.handle.inner.lock().unwrap();
-        let pending_state = match guard.instances.iter_mut().find_map(|instance| {
-            if instance.instance == *resource {
-                Some(&mut instance.pending_state)
-            } else {
-                None
-            }
-        }) {
-            Some(pending_state) => pending_state,
-            None => {
-                debug!("got request for untracked text-input");
-                return;
-            }
+        let inner = &mut *guard;
+        let Some(instance) = inner
+            .instances
+            .iter_mut()
+            .find(|instance| instance.instance == *resource)
+        else {
+            debug!("got request for untracked text-input");
+            return;
         };
+        let pending_state = &mut instance.pending_state;
 
         match request {
             zwp_text_input_v3::Request::Enable => {
@@ -294,8 +331,7 @@ where
             }
             zwp_text_input_v3::Request::Commit => {
                 let mut new_state = mem::take(pending_state);
-                let _ = pending_state;
-                let active_text_input_id = &mut guard.active_text_input_id;
+                let active_text_input_id = &mut inner.active_text_input_id;
 
                 if active_text_input_id.is_some() && *active_text_input_id != Some(resource.id()) {
                     debug!("discarding text_input request since we already have an active one");
@@ -305,6 +341,7 @@ where
                 match new_state.enable {
                     Some(true) => {
                         *active_text_input_id = Some(resource.id());
+                        instance.apply(&new_state);
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         self.input_method_handle.activate_input_method(state, &focus);
@@ -324,6 +361,7 @@ where
                             return;
                         }
 
+                        instance.apply(&new_state);
                         // Drop the guard before calling to other subsystems later on.
                         drop(guard);
                     }
@@ -398,6 +436,20 @@ struct Instance {
     instance: ZwpTextInputV3,
     serial: u32,
     pending_state: TextInputState,
+    cursor_rectangle: Option<Rectangle<i32, Logical>>,
+    content_type: Option<(ContentHint, ContentPurpose)>,
+}
+
+impl Instance {
+    /// Take over what a commit says about the field. Values last until the next enable.
+    fn apply(&mut self, state: &TextInputState) {
+        if state.enable == Some(true) {
+            self.cursor_rectangle = None;
+            self.content_type = None;
+        }
+        self.cursor_rectangle = state.cursor_rectangle.or(self.cursor_rectangle);
+        self.content_type = state.content_type.or(self.content_type);
+    }
 }
 
 #[derive(Debug, Default)]
