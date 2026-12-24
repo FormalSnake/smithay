@@ -40,6 +40,7 @@ use crate::{
         pointer::Focus,
     },
     utils::{IsAlive, Logical, Point, Serial},
+    wayland::selection::bound_mime_types,
     xwayland::{
         X11Surface, XwmHandler,
         xwm::{Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom, selection::XWmSelection},
@@ -446,7 +447,7 @@ impl XWmDnd {
                         self.selection.atoms.XdndTypeList,
                         AtomEnum::ANY,
                         0,
-                        0x1fffffff,
+                        4096,
                     )?
                     .reply()?;
                 let Some(values) = reply.value32() else {
@@ -461,7 +462,7 @@ impl XWmDnd {
             };
 
             drag_state.x11 = X11State::Active;
-            drag_state.metadata.mime_types = mimes;
+            drag_state.metadata.mime_types = bound_mime_types(mimes);
             drag_state.version = version;
         }
 

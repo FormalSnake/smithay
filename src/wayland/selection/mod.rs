@@ -78,6 +78,16 @@ pub(crate) fn add_mime_type(known: &mut Vec<String>, mime_type: String) {
     }
 }
 
+/// As many of the names as a source has room for, when they come all at once.
+#[cfg(feature = "xwayland")]
+pub(crate) fn bound_mime_types(mime_types: Vec<String>) -> Vec<String> {
+    let mut known = Vec::new();
+    for mime_type in mime_types {
+        add_mime_type(&mut known, mime_type);
+    }
+    known
+}
+
 pub(crate) mod private {
     /// `selection_dispatch!(self; Enum(foo) => foo.something())`
     /// expands to the equivalent of

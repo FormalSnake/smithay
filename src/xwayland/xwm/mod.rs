@@ -141,7 +141,7 @@ use crate::{
     output::Output,
     utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
     wayland::{
-        selection::SelectionTarget,
+        selection::{SelectionTarget, bound_mime_types},
         xwayland_shell::{self, XWaylandShellHandler},
     },
 };
@@ -2042,6 +2042,7 @@ where
 
                                 if let Some(selection) = selection.type_() {
                                     drop(_guard);
+                                    let mime_types = bound_mime_types(mime_types);
                                     XwmHandler::new_selection(state, xwm_id, selection, mime_types);
                                 }
                             }
