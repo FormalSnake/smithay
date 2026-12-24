@@ -284,3 +284,57 @@ fn field_stays_entered_when_an_input_method_leaves() {
     assert_eq!(f.events(), ["done 1"]);
     assert!(!f.seat.input_method().has_instance());
 }
+
+#[test]
+fn compositor_reads_caret_and_content_type() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    f.roundtrip();
+    assert_eq!(f.seat.text_input().text_field(), None);
+
+    field.enable();
+    field.set_cursor_rectangle(10, 20, 0, 16);
+    field.set_content_type(Hint::SensitiveData, Purpose::Password);
+    f.roundtrip();
+    assert_eq!(f.seat.text_input().text_field(), None, "nothing is committed yet");
+    field.commit();
+    f.roundtrip();
+    let mut expected = TextField {
+        surface: f.server.surface.clone().unwrap(),
+        cursor_rectangle: Some(Rectangle::new((10, 20).into(), (0, 16).into())),
+        content_hint: ContentHint::SensitiveData,
+        content_purpose: ContentPurpose::Password,
+    };
+    assert_eq!(f.seat.text_input().text_field().as_ref(), Some(&expected));
+
+    // The caret moves, the content type stays.
+    field.set_cursor_rectangle(30, 20, 0, 16);
+    field.commit();
+    f.roundtrip();
+    expected.cursor_rectangle = Some(Rectangle::new((30, 20).into(), (0, 16).into()));
+    assert_eq!(f.seat.text_input().text_field().as_ref(), Some(&expected));
+
+    // Enabling again starts from nothing.
+    field.enable();
+    field.commit();
+    f.roundtrip();
+    expected.cursor_rectangle = None;
+    expected.content_hint = ContentHint::None;
+    expected.content_purpose = ContentPurpose::Normal;
+    assert_eq!(f.seat.text_input().text_field().as_ref(), Some(&expected));
+
+    field.disable();
+    field.commit();
+    f.roundtrip();
+    assert_eq!(f.seat.text_input().text_field(), None);
+
+    field.enable();
+    field.commit();
+    f.roundtrip();
+    assert!(f.seat.text_input().text_field().is_some());
+    let keyboard = f.seat.get_keyboard().unwrap();
+    keyboard.set_focus(&mut f.server, None, SERIAL_COUNTER.next_serial());
+    assert_eq!(f.seat.text_input().text_field(), None);
+}
