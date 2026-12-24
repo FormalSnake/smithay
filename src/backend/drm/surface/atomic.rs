@@ -37,11 +37,43 @@ use tracing::{debug, info, info_span, instrument, trace, warn};
 
 use super::{PlaneConfig, PlaneState, VrrSupport};
 
+/// A mode as the kernel has it.
+///
+/// The kernel keeps a blob that is in use by itself, so ours only has to be there for the requests that name it.
+#[derive(Debug)]
+struct ModeBlob {
+    fd: Arc<DrmDeviceInternal>,
+    value: property::Value<'static>,
+}
+
+impl ModeBlob {
+    fn new(fd: &Arc<DrmDeviceInternal>, mode: &Mode) -> Result<Self, Error> {
+        let value = fd.create_property_blob(mode).map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Failed to create Property Blob for mode",
+                dev: fd.dev_path(),
+                source,
+            })
+        })?;
+        Ok(Self {
+            fd: fd.clone(),
+            value,
+        })
+    }
+}
+
+impl Drop for ModeBlob {
+    fn drop(&mut self) {
+        if let Err(err) = self.fd.destroy_property_blob(self.value.into()) {
+            debug!("Failed to destroy mode property blob: {}", err);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub active: bool,
     pub mode: Mode,
-    pub blob: property::Value<'static>,
     pub vrr: bool,
     pub connectors: HashSet<connector::Handle>,
 }
@@ -75,16 +107,6 @@ impl State {
         // we need to be sure, we require a mode to always be set without relying on the compiler.
         // So we cheat, because it works and is easier to handle later.
         let current_mode = crtc_info.mode().unwrap_or_else(|| unsafe { std::mem::zeroed() });
-        let current_blob = match crtc_info.mode() {
-            Some(mode) => fd.create_property_blob(&mode).map_err(|source| {
-                Error::Access(AccessError {
-                    errmsg: "Failed to create Property Blob for mode",
-                    dev: fd.dev_path(),
-                    source,
-                })
-            })?,
-            None => property::Value::Unknown(0),
-        };
 
         let res_handles = fd.resource_handles().map_err(|source| {
             Error::Access(AccessError {
@@ -146,7 +168,6 @@ impl State {
             // This is highly unlikely, but having a false negative should do no harm.
             active: active.unwrap_or(false),
             mode: current_mode,
-            blob: current_blob,
             // If we don't know the VRR state, the driver doesn't support the property
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
@@ -155,7 +176,6 @@ impl State {
 
     fn clear(&mut self) {
         self.mode = unsafe { std::mem::zeroed() };
-        self.blob = property::Value::Unknown(0);
         self.connectors.clear();
         self.active = false;
         self.vrr = false;
@@ -172,6 +192,8 @@ pub struct AtomicDrmSurface {
     prop_mapping: Arc<RwLock<PropMapping>>,
     state: RwLock<State>,
     pending: RwLock<State>,
+    /// The mode of `pending`
+    blob: Mutex<ModeBlob>,
     pub(super) span: tracing::Span,
 }
 
@@ -194,17 +216,10 @@ impl AtomicDrmSurface {
         );
 
         let state = State::current_state(&*fd, crtc, &mut prop_mapping.write().unwrap())?;
-        let blob = fd.create_property_blob(&mode).map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Failed to create Property Blob for mode",
-                dev: fd.dev_path(),
-                source,
-            })
-        })?;
+        let blob = ModeBlob::new(&fd, &mode)?;
         let pending = State {
             active: true,
             mode,
-            blob,
             vrr: false,
             connectors: connectors.iter().copied().collect(),
         };
@@ -219,6 +234,7 @@ impl AtomicDrmSurface {
             prop_mapping,
             state: RwLock::new(state),
             pending: RwLock::new(pending),
+            blob: Mutex::new(blob),
             span,
         };
 
@@ -360,7 +376,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                Some(pending.blob),
+                Some(self.blob.lock().unwrap().value),
                 pending.vrr,
                 &connectors,
                 [],
@@ -419,7 +435,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(self.blob.lock().unwrap().value),
             pending.vrr,
             &connectors,
             [&conn],
@@ -476,7 +492,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(self.blob.lock().unwrap().value),
             pending.vrr,
             &conns,
             removed,
@@ -504,13 +520,7 @@ impl AtomicDrmSurface {
         let mut pending = self.pending.write().unwrap();
 
         // check if new config is supported
-        let new_blob = self.fd.create_property_blob(&mode).map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Failed to create Property Blob for mode",
-                dev: self.fd.dev_path(),
-                source,
-            })
-        })?;
+        let new_blob = ModeBlob::new(&self.fd, &mode)?;
 
         let test_buffer = self.create_test_buffer(mode.size(), self.plane)?;
 
@@ -530,27 +540,22 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(new_blob),
+            Some(new_blob.value),
             pending.vrr,
             pending.connectors.iter(),
             [],
             [&plane_state],
         )?;
-        if let Err(err) = self
-            .fd
+        self.fd
             .atomic_commit(
                 AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
                 req.build()?,
             )
-            .map_err(|_| Error::TestFailed(self.crtc))
-        {
-            let _ = self.fd.destroy_property_blob(new_blob.into());
-            return Err(err);
-        }
+            .map_err(|_| Error::TestFailed(self.crtc))?;
 
         // seems to be, lets change the mode
         pending.mode = mode;
-        pending.blob = new_blob;
+        *self.blob.lock().unwrap() = new_blob;
 
         Ok(())
     }
@@ -653,7 +658,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(self.blob.lock().unwrap().value),
             value,
             &pending.connectors,
             &[],
@@ -732,7 +737,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(self.blob.lock().unwrap().value),
             pending.vrr,
             &pending_conns,
             removed,
@@ -804,7 +809,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                Some(pending.blob),
+                Some(self.blob.lock().unwrap().value),
                 pending.vrr,
                 &pending_conns,
                 removed,
@@ -819,12 +824,6 @@ impl AtomicDrmSurface {
 
                 return Err(Error::TestFailed(self.crtc));
             } else {
-                if current.mode != pending.mode {
-                    if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
-                        warn!("Failed to destroy old mode property blob: {}", err);
-                    }
-                }
-
                 // new config
                 req
             }
@@ -1035,17 +1034,9 @@ impl AtomicDrmSurface {
         };
 
         // Re-initialize the mode blob which might got lost after suspend/resume
-        let mut pending = self.pending.write().unwrap();
-        let blob = self.fd.create_property_blob(&pending.mode).map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Failed to create Property Blob for mode",
-                dev: self.fd.dev_path(),
-                source,
-            })
-        })?;
-
-        let old_blob = std::mem::replace(&mut pending.blob, blob);
-        let _ = self.fd.destroy_property_blob(old_blob.into());
+        let pending = self.pending.read().unwrap();
+        let blob = ModeBlob::new(&self.fd, &pending.mode)?;
+        *self.blob.lock().unwrap() = blob;
 
         Ok(())
     }
