@@ -265,14 +265,11 @@ impl GlesTargetInternal<'_> {
 
 impl Drop for GlesTargetInternal<'_> {
     fn drop(&mut self) {
-        match self {
-            GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
-                let _ = buf
-                    .0
-                    .destruction_callback_sender
-                    .send(CleanupResource::FramebufferObject(*fbo));
-            }
-            _ => {}
+        if let GlesTargetInternal::Renderbuffer { buf, fbo, .. } = self {
+            let _ = buf
+                .0
+                .destruction_callback_sender
+                .send(CleanupResource::FramebufferObject(*fbo));
         }
     }
 }

@@ -527,6 +527,7 @@ impl OutputDamageTracker {
             })
         }));
         {
+            #[allow(clippy::mutable_key_type)]
             let current_ids = elements.iter().map(|e| e.id()).collect::<HashSet<_>>();
             let mut last_instances = self
                 .last_state
