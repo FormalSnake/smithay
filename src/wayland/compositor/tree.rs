@@ -9,7 +9,7 @@ use crate::{
 use super::{
     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
     cache::MultiCache,
-    handlers::{SurfaceUserData, is_effectively_sync},
+    handlers::{SubsurfaceCachedState, SubsurfaceLocations, SurfaceUserData, is_effectively_sync},
     transaction::{Blocker, PendingTransaction, TransactionQueue},
 };
 use std::{
@@ -255,23 +255,14 @@ impl PrivateSurfaceData {
         }
     }
 
-    fn commit_sync_surface_tree(
-        surface: &WlSurface,
-        parent_transaction: &PendingTransaction,
-        dh: &DisplayHandle,
-    ) {
+    /// Takes what a surface and everything below it have committed so far into the transaction of its parent
+    fn take_sync_surface_tree(surface: &WlSurface, parent_transaction: &PendingTransaction) {
         let children = PrivateSurfaceData::get_children(surface);
         let mut my_data = Self::lock_user_data(surface);
 
         for child in children {
-            Self::commit_sync_surface_tree(&child, &my_data.pending_transaction, dh);
+            Self::take_sync_surface_tree(&child, &my_data.pending_transaction);
         }
-
-        let current_txid = my_data.current_txid;
-        my_data.public_data.cached_state.commit(Some(current_txid), dh);
-        my_data
-            .pending_transaction
-            .insert_state(surface.clone(), current_txid);
 
         let child_tx = std::mem::take(&mut my_data.pending_transaction);
         child_tx.merge_into(parent_transaction);
@@ -282,6 +273,20 @@ impl PrivateSurfaceData {
         let is_sync = is_effectively_sync(surface);
         let children = PrivateSurfaceData::get_children(surface);
         let mut my_data = Self::lock_user_data(surface);
+        // where our children are is state of ours
+        if !children.is_empty() {
+            let locations = children.iter().map(|child| {
+                let child_data = Self::lock_user_data(child);
+                let mut guard = child_data.public_data.cached_state.get::<SubsurfaceCachedState>();
+                (child.clone(), guard.pending().location)
+            });
+            my_data
+                .public_data
+                .cached_state
+                .get::<SubsurfaceLocations>()
+                .pending()
+                .0 = locations.collect();
+        }
         // commit our state
         let current_txid = my_data.current_txid;
         my_data.public_data.cached_state.commit(Some(current_txid), dh);
@@ -297,10 +302,10 @@ impl PrivateSurfaceData {
                 .map(|s| s.sync.load(Ordering::Acquire))
                 .unwrap_or(false);
 
-            // if we are not sync, but the child is we also have to commit the complete child surface tree
+            // if we are not sync, but the child is we also have to take the complete child surface tree
             if !is_sync && is_child_sync {
                 std::mem::drop(child_data);
-                Self::commit_sync_surface_tree(&child, &my_data.pending_transaction, dh);
+                Self::take_sync_surface_tree(&child, &my_data.pending_transaction);
             } else if is_sync || is_child_sync {
                 let child_tx = std::mem::take(&mut child_data.pending_transaction);
                 child_tx.merge_into(&my_data.pending_transaction);
@@ -330,6 +335,25 @@ impl PrivateSurfaceData {
             // apply might call commit, which might call blocker_cleared, so we need to free the queue before applying
             for transaction in transactions {
                 transaction.apply(dh, state)
+            }
+        }
+    }
+
+    /// Moves the subsurfaces to where the state of the surface that was just applied has them
+    pub fn place_subsurfaces(surface: &WlSurface) {
+        let locations = Self::with_states(surface, |states| {
+            let has_locations = states.cached_state.has::<SubsurfaceLocations>();
+            has_locations.then(|| {
+                let mut guard = states.cached_state.get::<SubsurfaceLocations>();
+                std::mem::take(&mut guard.current().0)
+            })
+        });
+        for (child, location) in locations.into_iter().flatten() {
+            let child_data = Self::lock_user_data(&child);
+            // it may have become the subsurface of another one while the transaction was blocked
+            if child_data.parent.as_ref() == Some(surface) {
+                let mut guard = child_data.public_data.cached_state.get::<SubsurfaceCachedState>();
+                guard.current().location = location;
             }
         }
     }

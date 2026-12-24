@@ -525,6 +525,8 @@ impl SubsurfaceUserData {
 pub struct SubsurfaceCachedState {
     /// Location of the top-left corner of this subsurface
     /// relative to its parent coordinate space
+    ///
+    /// A new one is current once the parent's next commit is applied, whatever the subsurface itself commits.
     pub location: Point<i32, Logical>,
 }
 
@@ -543,8 +545,22 @@ impl Cacheable for SubsurfaceCachedState {
         }
     }
 
+    fn merge_into(self, _into: &mut Self, _dh: &DisplayHandle) {
+        // The location is part of the parent's state, see `SubsurfaceLocations`.
+    }
+}
+
+/// Where a surface has its subsurfaces, as part of its own state.
+#[derive(Debug, Default)]
+pub(crate) struct SubsurfaceLocations(pub(crate) Vec<(WlSurface, Point<i32, Logical>)>);
+
+impl Cacheable for SubsurfaceLocations {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        std::mem::take(self)
+    }
+
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
-        into.location = self.location;
+        into.0.extend(self.0);
     }
 }
 

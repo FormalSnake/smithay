@@ -267,6 +267,7 @@ impl Transaction {
             PrivateSurfaceData::with_states(&surface, |states| {
                 states.cached_state.apply_state(id, dh);
             });
+            PrivateSurfaceData::place_subsurfaces(&surface);
 
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &surface);
 
