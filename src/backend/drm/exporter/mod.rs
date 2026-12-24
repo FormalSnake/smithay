@@ -9,7 +9,10 @@ use std::{
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::protocol::wl_buffer::WlBuffer;
 
-use crate::backend::{allocator::Buffer, renderer::element::UnderlyingStorage};
+use crate::backend::{
+    allocator::{Buffer, dmabuf::Dmabuf},
+    renderer::element::UnderlyingStorage,
+};
 
 use super::{DrmDeviceFd, Framebuffer};
 
@@ -24,6 +27,8 @@ pub enum ExportBuffer<'a, B: Buffer> {
     /// A wayland buffer
     #[cfg(feature = "wayland_frontend")]
     Wayland(&'a WlBuffer),
+    /// A dmabuf of the compositor itself
+    Dmabuf(&'a Dmabuf),
     /// A [`Allocator`][crate::backend::allocator::Allocator] buffer
     Allocator(&'a B),
 }
@@ -35,6 +40,7 @@ impl<'a, B: Buffer> ExportBuffer<'a, B> {
         match storage {
             #[cfg(feature = "wayland_frontend")]
             UnderlyingStorage::Wayland(buffer) => Some(Self::Wayland(buffer)),
+            UnderlyingStorage::Dmabuf(dmabuf) => Some(Self::Dmabuf(dmabuf)),
             UnderlyingStorage::Memory { .. } => None,
             UnderlyingStorage::SolidColor(_) => None,
         }

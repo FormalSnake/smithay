@@ -247,6 +247,13 @@ impl Dmabuf {
         WeakDmabuf(Arc::downgrade(&self.0))
     }
 
+    /// Whether another handle to this [`Dmabuf`] exists besides this one.
+    ///
+    /// A frame that scans the buffer out holds one until a later frame has replaced it on screen.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     /// Presumably compatible device for buffer import
     ///
     /// This is inferred from client apis, as there is no kernel api or other guarantee this is correct,
