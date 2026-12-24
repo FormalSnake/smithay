@@ -3673,13 +3673,20 @@ mod tests {
 }
 
 #[cfg(test)]
-mod context_activation_tests {
+pub(crate) mod context_activation_tests {
     use super::*;
-    use crate::backend::egl::EGLDisplay;
+    use crate::backend::egl::{
+        EGLDisplay, EGLError,
+        context::{GlAttributes, PixelFormatRequirements},
+        display::EGLDisplayHandle,
+        ffi::egl as ffi_egl,
+        native::{EGLNativeDisplay, EGLNativeSurface, EGLPlatform},
+        wrap_egl_call_ptr,
+    };
 
     // Prefer software rendering so the tests can run without a GPU: Mesa offers a software
     // device even on a machine with no DRM node.
-    fn test_renderer() -> GlesRenderer {
+    pub(crate) fn test_renderer() -> GlesRenderer {
         let mut devices = EGLDevice::enumerate()
             .expect("EGL device enumeration failed; Mesa provides the software device these tests need")
             .collect::<Vec<_>>();
@@ -3762,5 +3769,72 @@ mod context_activation_tests {
                 "by texture: {by_texture}"
             );
         }
+    }
+
+    /// A device with configs for pbuffers, which are the window surfaces of a machine without a display.
+    struct Pbuffers(EGLDevice);
+
+    impl EGLNativeDisplay for Pbuffers {
+        fn supported_platforms(&self) -> Vec<EGLPlatform<'_>> {
+            self.0.supported_platforms()
+        }
+        fn surface_type(&self) -> i32 {
+            ffi_egl::PBUFFER_BIT as i32
+        }
+    }
+
+    struct Pbuffer(i32);
+
+    unsafe impl EGLNativeSurface for Pbuffer {
+        unsafe fn create(
+            &self,
+            display: &Arc<EGLDisplayHandle>,
+            config: ffi_egl::types::EGLConfig,
+        ) -> Result<*const std::ffi::c_void, EGLError> {
+            let (width, height) = (ffi_egl::WIDTH as i32, ffi_egl::HEIGHT as i32);
+            let attributes = [width, self.0, height, self.0, ffi_egl::NONE as i32];
+            wrap_egl_call_ptr(|| unsafe {
+                ffi_egl::CreatePbufferSurface(***display, config, attributes.as_ptr())
+            })
+        }
+    }
+
+    /// The read buffer of a window's own framebuffer is state of the context.
+    #[test]
+    fn window_can_be_blitted_after_its_pixels_were_read() {
+        let devices = EGLDevice::enumerate().unwrap();
+        let device = devices.into_iter().find(|device| device.is_software()).unwrap();
+        let display = unsafe { EGLDisplay::new(Pbuffers(device)) }.unwrap();
+        let attributes = GlAttributes {
+            version: (3, 0),
+            profile: None,
+            debug: false,
+            vsync: false,
+        };
+        let context =
+            EGLContext::new_with_config(&display, attributes, PixelFormatRequirements::_8_bit()).unwrap();
+        let (format, config) = (context.pixel_format().unwrap(), context.config_id());
+        let mut window = unsafe { EGLSurface::new(&display, format, config, Pbuffer(2)) }.unwrap();
+        let mut renderer = unsafe { GlesRenderer::new(context) }.unwrap();
+
+        let size = Size::from((2, 2));
+        let (all, on_target) = (Rectangle::from_size(size), Rectangle::from_size((2, 2).into()));
+        let mut copy: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, size).unwrap();
+        {
+            let mut from = renderer.bind(&mut window).unwrap();
+            let mut frame = renderer
+                .render(&mut from, (2, 2).into(), Transform::Normal)
+                .unwrap();
+            frame.clear(Color32F::new(1., 0., 0., 1.), &[on_target]).unwrap();
+            let _ = frame.finish().unwrap();
+            let read = renderer.copy_framebuffer(&from, all, Fourcc::Abgr8888).unwrap();
+            assert_eq!(renderer.map_texture(&read).unwrap(), [255, 0, 0, 255].repeat(4));
+
+            let mut to = renderer.bind(&mut copy).unwrap();
+            let blit = renderer.blit(&from, &mut to, on_target, on_target, TextureFilter::Nearest);
+            blit.unwrap().wait().unwrap();
+        }
+        let copied = renderer.copy_texture(&copy, all, Fourcc::Abgr8888).unwrap();
+        assert_eq!(renderer.map_texture(&copied).unwrap(), [255, 0, 0, 255].repeat(4));
     }
 }
