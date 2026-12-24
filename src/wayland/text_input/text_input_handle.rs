@@ -368,19 +368,24 @@ where
         let deactivate_im = {
             let mut inner = self.handle.inner.lock().unwrap();
             inner.instances.retain(|inst| inst.instance.id() != destroyed_id);
+            let destroyed_active = inner.active_text_input_id.as_ref() == Some(&destroyed_id);
+            if destroyed_active {
+                inner.active_text_input_id = None;
+            }
             let destroyed_focused = inner
                 .focus
                 .as_ref()
                 .map(|focus| focus.id().same_client_as(&destroyed_id))
                 .unwrap_or(true);
 
-            // Deactivate IM when we either lost focus entirely or destroyed text-input for the
-            // currently focused client.
-            destroyed_focused
-                && !inner
-                    .instances
-                    .iter()
-                    .any(|inst| inst.instance.id().same_client_as(&destroyed_id))
+            // Deactivate IM when the enabled text-input is destroyed, and when we either lost
+            // focus entirely or destroyed text-input for the currently focused client.
+            destroyed_active
+                || (destroyed_focused
+                    && !inner
+                        .instances
+                        .iter()
+                        .any(|inst| inst.instance.id().same_client_as(&destroyed_id)))
         };
 
         if deactivate_im {

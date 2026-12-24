@@ -66,6 +66,8 @@ use super::input_method::InputMethodHandle;
 
 const MANAGER_VERSION: u32 = 1;
 
+#[cfg(test)]
+mod tests;
 mod text_input_handle;
 
 /// Hooks for text input activation
@@ -167,7 +169,7 @@ where
                     },
                 );
                 handle.add_instance(&instance);
-                if input_method_handle.has_instance() {
+                if input_method_handle.has_instance() || handle.compositor_input_method() {
                     handle.enter();
                 }
             }

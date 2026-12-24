@@ -380,7 +380,19 @@ where
         // Only the active instance leaving frees the seat.
         if self.handle.is_active_instance(input_method) {
             self.handle.inner.lock().unwrap().instance = None;
-            self.text_input_handle.leave();
+            if self.text_input_handle.compositor_input_method() {
+                // The compositor stays an input method, so the field stays entered. What the one
+                // that left sent without a `commit` has already been forwarded, and `done` would
+                // apply it.
+                self.text_input_handle.with_active_text_input(|ti, _surface| {
+                    ti.preedit_string(None, 0, 0);
+                    ti.commit_string(None);
+                    ti.delete_surrounding_text(0, 0);
+                });
+                self.text_input_handle.done(false);
+            } else {
+                self.text_input_handle.leave();
+            }
         }
     }
 }
