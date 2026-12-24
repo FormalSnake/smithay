@@ -106,7 +106,7 @@ use wayland_server::{
 
 use super::compositor::CompositorHandler;
 
-/// How many input events an object remembers. An app that copies something answers with the serial of one of the latest.
+/// How many input events an object remembers. An app that copies something was asked to by one of the latest.
 const REMEMBERED_INPUT: usize = 64;
 
 /// The serials of the latest keys, buttons or touches an object of a client was sent.
@@ -122,8 +122,10 @@ impl SentInput {
         serials.push_back(serial);
     }
 
-    fn contains(&self, serial: Serial) -> bool {
-        self.0.lock().unwrap().contains(&serial)
+    /// The latest one that is no newer than this.
+    fn until(&self, serial: Serial) -> Option<Serial> {
+        let serials = self.0.lock().unwrap();
+        serials.iter().rev().find(|sent| **sent <= serial).copied()
     }
 }
 
@@ -257,29 +259,22 @@ impl<D: SeatHandler + 'static> Seat<D>
 where
     <D as SeatHandler>::KeyboardFocus: WaylandFocus,
 {
-    /// Whether a client was sent a key, a button or a touch with this serial, and not long ago.
-    pub(crate) fn has_sent_input(&self, client: &Client, serial: Serial) -> bool {
-        let key = |kbd: WlKeyboard| {
-            kbd.data::<KeyboardUserData<D>>()
-                .is_some_and(|data| data.sent.contains(serial))
-        };
-        let button = |ptr: WlPointer| {
-            ptr.data::<PointerUserData<D>>()
-                .is_some_and(|data| data.sent.contains(serial))
-        };
-        let touch = |touch: WlTouch| {
-            touch
-                .data::<TouchUserData<D>>()
-                .is_some_and(|data| data.sent.contains(serial))
-        };
-        self.get_keyboard()
-            .is_some_and(|handle| handle.client_keyboards(client).any(key))
-            || self
-                .get_pointer()
-                .is_some_and(|handle| handle.client_pointers(client).any(button))
-            || self
-                .get_touch()
-                .is_some_and(|handle| handle.client_touch(client).any(touch))
+    /// The latest key, button or touch a client was sent that is no newer than this serial.
+    ///
+    /// The serial itself may be that of another event: GTK 3 names the last one it saw of any kind, which is often that of
+    /// the keyboard or the pointer leaving.
+    pub(crate) fn input_until(&self, client: &Client, serial: Serial) -> Option<Serial> {
+        let key = |kbd: WlKeyboard| kbd.data::<KeyboardUserData<D>>()?.sent.until(serial);
+        let button = |ptr: WlPointer| ptr.data::<PointerUserData<D>>()?.sent.until(serial);
+        let touch = |touch: WlTouch| touch.data::<TouchUserData<D>>()?.sent.until(serial);
+        let newer = |a: Serial, b: Serial| if a < b { b } else { a };
+        let keyboard = self.get_keyboard();
+        let pointer = self.get_pointer();
+        let finger = self.get_touch();
+        let key = keyboard.and_then(|it| it.client_keyboards(client).filter_map(key).reduce(newer));
+        let button = pointer.and_then(|it| it.client_pointers(client).filter_map(button).reduce(newer));
+        let touch = finger.and_then(|it| it.client_touch(client).filter_map(touch).reduce(newer));
+        [key, button, touch].into_iter().flatten().reduce(newer)
     }
 }
 

@@ -154,10 +154,10 @@ where
                     .get_keyboard()
                     .is_some_and(|keyboard| keyboard.client_of_object_has_focus(&resource.id()));
                 // A client may need a while to answer the input that asks it to copy, and have lost the focus by then.
-                let late = !focused
-                    && seat.has_sent_input(client, serial)
-                    && seat_data.borrow().is_newest(SelectionTarget::Clipboard, serial);
-                if !focused && !late {
+                let late = seat.input_until(client, serial).filter(|input| {
+                    !focused && seat_data.borrow().is_newest(SelectionTarget::Clipboard, *input)
+                });
+                if !focused && late.is_none() {
                     debug!(
                         client = ?client,
                         "denying setting selection by a non-focused client"
@@ -185,8 +185,8 @@ where
 
                 let mut seat_data = seat_data.borrow_mut();
                 seat_data.set_clipboard_selection::<D>(dh, source.map(OfferReplySource::Client));
-                if late {
-                    seat_data.set_since(SelectionTarget::Clipboard, serial);
+                if let Some(input) = late {
+                    seat_data.set_since(SelectionTarget::Clipboard, input);
                 }
             }
             wl_data_device::Request::Release => seat

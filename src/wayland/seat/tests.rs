@@ -319,6 +319,40 @@ fn a_client_that_lost_the_keyboard_still_copies_what_it_was_asked_to() {
 }
 
 #[test]
+fn a_late_copy_may_name_a_later_event_than_the_key() {
+    let mut f = Fixture::new();
+    f.focus(0);
+    f.press();
+    let left = SERIAL_COUNTER.next_serial();
+    f.focus(1);
+    f.copy(0, "late", left);
+    assert_eq!(f.server.copied, ["late"]);
+    // The key has been answered, whatever is named.
+    f.copy(0, "again", SERIAL_COUNTER.next_serial());
+    assert_eq!(f.server.copied, ["late"]);
+
+    // Nor does it make an old key newer than what was copied since.
+    let mut f = Fixture::new();
+    f.focus(0);
+    f.press();
+    f.focus(1);
+    let second = f.press();
+    f.copy(1, "newer", second);
+    f.copy(0, "older", SERIAL_COUNTER.next_serial());
+    assert_eq!(f.server.copied, ["newer"]);
+}
+
+#[test]
+fn a_client_that_had_the_keyboard_and_no_input_copies_nothing_late() {
+    let mut f = Fixture::new();
+    f.focus(0);
+    let left = SERIAL_COUNTER.next_serial();
+    f.focus(1);
+    f.copy(0, "sneaky", left);
+    assert!(f.server.copied.is_empty());
+}
+
+#[test]
 fn a_finger_asks_as_well_as_a_key() {
     let mut f = Fixture::new();
     f.focus(1);
