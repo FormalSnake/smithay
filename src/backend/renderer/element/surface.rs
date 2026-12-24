@@ -72,7 +72,7 @@ use crate::{
         Color32F, Frame, ImportAll, Renderer, Texture,
         utils::{
             Buffer, DamageSet, DamageSnapshot, OpaqueRegions, RendererSurfaceState,
-            RendererSurfaceStateUserData, SurfaceView, buffer_to_surface,
+            RendererSurfaceStateUserData, SurfaceView, buffer_to_surface, surface_to_buffer,
         },
     },
     utils::{
@@ -365,7 +365,8 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoords> {
-        self.view.src.to_buffer(
+        surface_to_buffer(
+            self.view.src,
             self.buffer_scale as f64,
             self.buffer_transform,
             &self.buffer_size().to_f64(),

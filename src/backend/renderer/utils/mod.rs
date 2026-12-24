@@ -1,13 +1,44 @@
 //! Utility module for helpers around drawing [`WlSurface`](wayland_server::protocol::wl_surface::WlSurface)s
 //! and [`RenderElement`](super::element::RenderElement)s with [`Renderer`](super::Renderer)s.
 
-use crate::utils::{Buffer as BufferCoord, Coordinate, Logical, Physical, Point, Rectangle, Size};
+use crate::utils::{
+    Buffer as BufferCoord, Coordinate, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
+};
 use std::{collections::VecDeque, fmt, sync::Arc};
 
 #[cfg(feature = "wayland_frontend")]
 mod wayland;
 #[cfg(feature = "wayland_frontend")]
 pub use self::wayland::*;
+
+/// Where a part of what a buffer shows is in the buffer.
+///
+/// The transform of a buffer says how it was turned to get its content, so the way to the buffer is the inverse of
+/// the one [`Rectangle::to_buffer`] takes. `area` is the size of all that the buffer shows.
+pub(crate) fn surface_to_buffer<N: Coordinate>(
+    rect: Rectangle<N, Logical>,
+    scale: impl Into<Scale<N>>,
+    transform: Transform,
+    area: &Size<N, Logical>,
+) -> Rectangle<N, BufferCoord> {
+    rect.to_buffer(scale, transform.invert(), area)
+}
+
+/// Where a part of a buffer is in what it shows, the inverse of [`surface_to_buffer`].
+pub(crate) fn buffer_to_surface<N: Coordinate>(
+    rect: Rectangle<N, BufferCoord>,
+    scale: impl Into<Scale<N>>,
+    transform: Transform,
+    buffer: &Size<N, BufferCoord>,
+) -> Rectangle<N, Logical> {
+    // Flipped and turned by a quarter is its own inverse, which is what `Rectangle::to_logical` does already.
+    let transform = if transform.flipped() {
+        transform
+    } else {
+        transform.invert()
+    };
+    rect.to_logical(scale, transform, buffer)
+}
 
 /// A simple wrapper for counting commits
 ///

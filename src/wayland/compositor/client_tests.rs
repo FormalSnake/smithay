@@ -537,3 +537,54 @@ fn a_second_fractional_scale_is_an_error_of_the_manager() {
     let code = wp_fractional_scale_manager_v1::Error::FractionalScaleExists as u32;
     assert_eq!(f.error(), Some((code, interface)));
 }
+
+/// Turned and scaled buffers through the element a compositor draws a surface with.
+#[cfg(feature = "renderer_gl")]
+#[test]
+fn a_viewport_and_damage_of_a_turned_buffer() {
+    use crate::backend::renderer::element::{
+        Kind,
+        surface::WaylandSurfaceRenderElement,
+        turned_tests::{Picture, check},
+    };
+
+    let mut f = Fixture::new();
+    check(false, |renderer, picture, shown, changed| {
+        let Picture { transform, scale } = picture;
+        let size = picture.size().into();
+        let number = f.server.surfaces.len();
+        let surface = f.surface();
+        let viewport = f.viewporter.get_viewport(&surface, &f.queue.handle(), ());
+        surface.set_buffer_scale(scale);
+        surface.set_buffer_transform(match transform {
+            crate::utils::Transform::Normal => Transform::Normal,
+            crate::utils::Transform::_90 => Transform::_90,
+            crate::utils::Transform::_180 => Transform::_180,
+            crate::utils::Transform::_270 => Transform::_270,
+            crate::utils::Transform::Flipped => Transform::Flipped,
+            crate::utils::Transform::Flipped90 => Transform::Flipped90,
+            crate::utils::Transform::Flipped180 => Transform::Flipped180,
+            crate::utils::Transform::Flipped270 => Transform::Flipped270,
+        });
+        if let Some(shown) = shown.map(|shown| shown.to_f64()) {
+            viewport.set_source(shown.loc.x, shown.loc.y, shown.size.w, shown.size.h);
+        }
+        surface.attach(Some(&f.buffer_of(size, &picture.pixels(None))), 0, 0);
+        surface.commit();
+        let commit = f.picture(number, |state| state.current_commit());
+        if let Some(changed) = changed {
+            surface.attach(Some(&f.buffer_of(size, &picture.pixels(Some(changed)))), 0, 0);
+            surface.damage_buffer(changed.loc.x, changed.loc.y, changed.size.w, changed.size.h);
+            surface.commit();
+        }
+        assert_eq!(f.error(), None);
+        let element = with_states(&f.server.surfaces[number], |states| {
+            let surface = &f.server.surfaces[number];
+            let (at, kind) = ((0., 0.).into(), Kind::Unspecified);
+            WaylandSurfaceRenderElement::from_surface(renderer, surface, states, at, 1., kind)
+        });
+        viewport.destroy();
+        surface.destroy();
+        (element.unwrap().unwrap(), commit)
+    });
+}

@@ -203,7 +203,9 @@ use crate::{
         allocator::Fourcc,
         renderer::{
             ContextId, Frame, ImportMem, Renderer, Texture,
-            utils::{DamageBag, DamageSet, DamageSnapshot, OpaqueRegions},
+            utils::{
+                DamageBag, DamageSet, DamageSnapshot, OpaqueRegions, buffer_to_surface, surface_to_buffer,
+            },
         },
     },
     utils::{
@@ -511,7 +513,7 @@ impl<T: Texture> TextureRenderElement<T> {
         let opaque_regions = opaque_regions.map(|regions| {
             regions
                 .into_iter()
-                .map(|region| region.to_logical(scale, transform, &texture.size()))
+                .map(|region| buffer_to_surface(region, scale, transform, &texture.size()))
                 .collect::<Vec<_>>()
         });
         TextureRenderElement {
@@ -621,9 +623,8 @@ where
     }
 
     fn src(&self) -> Rectangle<f64, Buffer> {
-        let size = self.logical_size();
-        self.src()
-            .to_buffer(self.scale as f64, self.transform, &size.to_f64())
+        let area = self.texture.size().to_logical(self.scale, self.transform);
+        surface_to_buffer(self.src(), self.scale as f64, self.transform, &area.to_f64())
     }
 
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
@@ -634,14 +635,18 @@ where
         self.damage_since(commit)
             .into_iter()
             .filter_map(|rect| {
-                rect.to_f64()
-                    .to_logical(self.scale as f64, self.transform, &texture_size.to_f64())
-                    .intersection(src)
-                    .map(|rect| self.rect_to_global(rect).to_i32_up::<i32>())
-                    .map(|rect| {
-                        let surface_scale = physical_size.to_f64() / logical_size.to_f64().to_physical(scale);
-                        rect.to_physical_precise_up(surface_scale * scale)
-                    })
+                buffer_to_surface(
+                    rect.to_f64(),
+                    self.scale as f64,
+                    self.transform,
+                    &texture_size.to_f64(),
+                )
+                .intersection(src)
+                .map(|rect| self.rect_to_global(rect).to_i32_up::<i32>())
+                .map(|rect| {
+                    let surface_scale = physical_size.to_f64() / logical_size.to_f64().to_physical(scale);
+                    rect.to_physical_precise_up(surface_scale * scale)
+                })
             })
             .collect::<DamageSet<_, _>>()
     }

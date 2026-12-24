@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::{CommitCounter, DamageBag, DamageSet, DamageSnapshot, SurfaceView};
+use super::{CommitCounter, DamageBag, DamageSet, DamageSnapshot, SurfaceView, surface_to_buffer};
 use tracing::{error, instrument, warn};
 use wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 
@@ -694,38 +694,10 @@ where
     Ok(Some(render_damage))
 }
 
-/// Where a part of a surface is in its buffer.
-///
-/// `wl_surface.set_buffer_transform` says how the buffer was turned to get its content, so the way from the surface to the
-/// buffer is the inverse of the one [`Rectangle::to_buffer`] takes.
-fn surface_to_buffer(
-    rect: Rectangle<i32, Logical>,
-    scale: i32,
-    transform: Transform,
-    surface: &Size<i32, Logical>,
-) -> Rectangle<i32, BufferCoord> {
-    rect.to_buffer(scale, transform.invert(), surface)
-}
-
-/// Where a part of a buffer is in its surface, the inverse of [`surface_to_buffer`].
-pub(crate) fn buffer_to_surface(
-    rect: Rectangle<f64, BufferCoord>,
-    scale: f64,
-    transform: Transform,
-    buffer: &Size<f64, BufferCoord>,
-) -> Rectangle<f64, Logical> {
-    // Flipped and turned by a quarter is its own inverse, which is what `Rectangle::to_logical` does already.
-    let transform = if transform.flipped() {
-        transform
-    } else {
-        transform.invert()
-    };
-    rect.to_logical(scale, transform, buffer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::renderer::utils::buffer_to_surface;
 
     /// The pixel of a buffer that a pixel of the surface comes from, by the words of `wl_output.transform`.
     fn pixel(transform: Transform, (x, y): (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {

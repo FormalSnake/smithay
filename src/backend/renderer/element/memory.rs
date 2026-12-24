@@ -116,7 +116,10 @@ use crate::{
         allocator::{Fourcc, format::get_bpp},
         renderer::{
             ErasedContextId, Frame, ImportMem, Renderer,
-            utils::{CommitCounter, DamageBag, DamageSet, DamageSnapshot, OpaqueRegions},
+            utils::{
+                CommitCounter, DamageBag, DamageSet, DamageSnapshot, OpaqueRegions, buffer_to_surface,
+                surface_to_buffer,
+            },
         },
     },
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
@@ -527,8 +530,10 @@ impl<R: Renderer> MemoryRenderBufferRenderElement<R> {
     }
 
     fn scale(&self) -> Scale<f64> {
-        let src = self.src();
-        Scale::from((self.size.w as f64 / src.size.w, self.size.h as f64 / src.size.h))
+        Scale::from((
+            self.size.w as f64 / self.src.size.w,
+            self.size.h as f64 / self.src.size.h,
+        ))
     }
 }
 
@@ -546,10 +551,15 @@ impl<R: Renderer> Element for MemoryRenderBufferRenderElement<R> {
     }
 
     fn src(&self) -> Rectangle<f64, Buffer> {
-        self.src.to_buffer(
+        let area = self
+            .buffer
+            .size
+            .to_logical(self.buffer_scale, self.buffer_transform);
+        surface_to_buffer(
+            self.src,
             self.buffer_scale as f64,
             self.buffer_transform,
-            &self.size.to_f64(),
+            &area.to_f64(),
         )
     }
 
@@ -567,22 +577,22 @@ impl<R: Renderer> Element for MemoryRenderBufferRenderElement<R> {
                 damage
                     .into_iter()
                     .filter_map(|rect| {
-                        rect.to_f64()
-                            .to_logical(
-                                self.buffer_scale as f64,
-                                self.buffer_transform,
-                                &self.buffer.size.to_f64(),
-                            )
-                            .intersection(self.src)
-                            .map(|mut rect| {
-                                rect.loc -= self.src.loc;
-                                rect.upscale(logical_scale)
-                            })
-                            .map(|rect| {
-                                let surface_scale =
-                                    physical_size.to_f64() / self.size.to_f64().to_physical(scale);
-                                rect.to_physical_precise_up(surface_scale * scale)
-                            })
+                        buffer_to_surface(
+                            rect.to_f64(),
+                            self.buffer_scale as f64,
+                            self.buffer_transform,
+                            &self.buffer.size.to_f64(),
+                        )
+                        .intersection(self.src)
+                        .map(|mut rect| {
+                            rect.loc -= self.src.loc;
+                            rect.upscale(logical_scale)
+                        })
+                        .map(|rect| {
+                            let surface_scale =
+                                physical_size.to_f64() / self.size.to_f64().to_physical(scale);
+                            rect.to_physical_precise_up(surface_scale * scale)
+                        })
                     })
                     .collect::<DamageSet<_, _>>()
             })
@@ -600,21 +610,21 @@ impl<R: Renderer> Element for MemoryRenderBufferRenderElement<R> {
         self.opaque_regions
             .iter()
             .filter_map(|rect| {
-                rect.to_f64()
-                    .to_logical(
-                        self.buffer_scale as f64,
-                        self.buffer_transform,
-                        &self.buffer.size.to_f64(),
-                    )
-                    .intersection(self.src)
-                    .map(|mut rect| {
-                        rect.loc -= self.src.loc;
-                        rect.upscale(logical_scale)
-                    })
-                    .map(|rect| {
-                        let surface_scale = physical_size.to_f64() / self.size.to_f64().to_physical(scale);
-                        rect.to_physical_precise_up(surface_scale * scale)
-                    })
+                buffer_to_surface(
+                    rect.to_f64(),
+                    self.buffer_scale as f64,
+                    self.buffer_transform,
+                    &self.buffer.size.to_f64(),
+                )
+                .intersection(self.src)
+                .map(|mut rect| {
+                    rect.loc -= self.src.loc;
+                    rect.upscale(logical_scale)
+                })
+                .map(|rect| {
+                    let surface_scale = physical_size.to_f64() / self.size.to_f64().to_physical(scale);
+                    rect.to_physical_precise_up(surface_scale * scale)
+                })
             })
             .collect::<OpaqueRegions<_, _>>()
     }
