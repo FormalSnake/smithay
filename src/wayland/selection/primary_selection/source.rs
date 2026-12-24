@@ -9,7 +9,9 @@ use crate::{
     input::Seat,
     wayland::{
         Dispatch2,
-        selection::{offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider},
+        selection::{
+            add_mime_type, offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider,
+        },
     },
 };
 
@@ -57,7 +59,7 @@ where
 
         match request {
             primary_source::Request::Offer { mime_type } => {
-                data.mime_types.push(mime_type);
+                add_mime_type(&mut data.mime_types, mime_type);
             }
             primary_source::Request::Destroy => {}
             _ => unreachable!(),

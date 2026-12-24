@@ -61,6 +61,23 @@ pub enum SelectionTarget {
     Clipboard,
 }
 
+/// How many bytes the names of a source's mime types can take together.
+///
+/// They are sent to the focused client and to every data control device, whose connection ends when it
+/// cannot take them all.
+const MAX_MIME_TYPES: usize = 16 * 1024;
+
+/// Add a mime type to those of a source, unless there is no room for it.
+pub(crate) fn add_mime_type(known: &mut Vec<String>, mime_type: String) {
+    // The header of the event, the length of the string and its end.
+    let size = |name: &String| name.len() + 16;
+    if known.iter().map(size).sum::<usize>() + size(&mime_type) <= MAX_MIME_TYPES {
+        known.push(mime_type);
+    } else {
+        tracing::debug!("a source has too many mime types, and one is left out");
+    }
+}
+
 pub(crate) mod private {
     /// `selection_dispatch!(self; Enum(foo) => foo.something())`
     /// expands to the equivalent of
@@ -107,4 +124,20 @@ pub(crate) mod private {
     }
 
     pub(crate) use selection_dispatch;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_has_room_for_so_many_mime_types() {
+        let mut known = Vec::new();
+        for i in 0..100_000 {
+            add_mime_type(&mut known, format!("application/x-{i}"));
+        }
+        assert!((100..1000).contains(&known.len()));
+        add_mime_type(&mut known, "x".repeat(4000));
+        assert!(known.iter().all(|name| name.len() < 100));
+    }
 }
