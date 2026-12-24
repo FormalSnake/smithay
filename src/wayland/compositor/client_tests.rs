@@ -2,7 +2,10 @@
 
 use std::{
     os::{fd::AsFd, unix::net::UnixStream},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use wayland_client::{
@@ -31,14 +34,14 @@ use wayland_protocols::{
     },
 };
 use wayland_server::{
-    Client, Display,
+    Client, Display, Resource,
     backend::{ClientData, ClientId, DisconnectReason},
     protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
 };
 
 use super::{
-    CompositorClientState, CompositorHandler, CompositorState, SubsurfaceCachedState, SurfaceAttributes,
-    with_states,
+    Blocker, BlockerState, CompositorClientState, CompositorHandler, CompositorState, SubsurfaceCachedState,
+    SurfaceAttributes, TraversalAction, add_blocker, with_states, with_surface_tree_upward,
 };
 use crate::{
     backend::renderer::utils::{RendererSurfaceState, on_commit_buffer_handler, with_renderer_surface_state},
@@ -237,10 +240,14 @@ impl Fixture {
         (surface, subsurface)
     }
 
-    fn buffer(&self, (width, height): (i32, i32)) -> WlBuffer {
+    fn buffer(&self, size: (i32, i32)) -> WlBuffer {
+        self.buffer_of(size, &vec![0; (size.0 * size.1 * 4) as usize])
+    }
+
+    fn buffer_of(&self, (width, height): (i32, i32), pixels: &[u8]) -> WlBuffer {
         let size = width * height * 4;
         let file = rustix::fs::memfd_create("pixels", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-        rustix::fs::ftruncate(&file, size as u64).unwrap();
+        assert_eq!(rustix::io::write(&file, pixels).unwrap(), size as usize);
         let qh = self.queue.handle();
         let pool = self.shm.create_pool(file.as_fd(), size, &qh, ());
         let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, &qh, ());
@@ -261,9 +268,58 @@ impl Fixture {
         })
     }
 
+    /// The numbers of the surfaces that are shown and where they are in their parents, the lowest first.
+    fn shown(&mut self) -> Vec<(usize, (i32, i32))> {
+        self.sync();
+        let mut shown = Vec::new();
+        with_surface_tree_upward(
+            &self.server.surfaces[0],
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, states, _| {
+                let number = self.server.surfaces.iter().position(|other| other == surface);
+                let location = states
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .current()
+                    .location;
+                shown.push((number.unwrap(), location.into()));
+            },
+            |_, _, _| true,
+        );
+        shown
+    }
+
+    /// The next commit of the surface with this number waits until [`Fixture::release`].
+    fn block(&mut self, surface: usize) -> Block {
+        self.sync();
+        let block = Block::default();
+        add_blocker(&self.server.surfaces[surface], block.clone());
+        block
+    }
+
+    fn release(&mut self, block: Block) {
+        block.0.store(true, Ordering::Relaxed);
+        let client = self.server.surfaces[0].client().unwrap();
+        let state = &client.get_data::<ServerClientData>().unwrap().0;
+        state.blocker_cleared(&mut self.server, &self.display.handle());
+    }
+
     fn picture<T>(&mut self, surface: usize, read: impl FnMut(&mut RendererSurfaceState) -> T) -> T {
         self.sync();
         with_renderer_surface_state(&self.server.surfaces[surface], read).unwrap()
+    }
+}
+
+#[derive(Clone, Default)]
+struct Block(Arc<AtomicBool>);
+
+impl Blocker for Block {
+    fn state(&self) -> BlockerState {
+        match self.0.load(Ordering::Relaxed) {
+            true => BlockerState::Released,
+            false => BlockerState::Pending,
+        }
     }
 }
 
@@ -292,15 +348,85 @@ fn a_subsurface_moves_with_the_commit_of_its_parent() {
         }
         subsurface.set_position(3, 4);
         child.commit();
-        assert_eq!(f.location(1), (0, 0).into(), "its own commit, sync: {sync}");
+        assert_eq!(f.shown(), [(0, (0, 0))], "its own commit, sync: {sync}");
         root.commit();
-        assert_eq!(f.location(1), (3, 4).into(), "sync: {sync}");
+        assert_eq!(f.shown(), [(0, (0, 0)), (1, (3, 4))], "sync: {sync}");
 
         // Without any commit of the subsurface.
         subsurface.set_position(5, 6);
         root.commit();
-        assert_eq!(f.location(1), (5, 6).into(), "sync: {sync}");
+        assert_eq!(f.shown(), [(0, (0, 0)), (1, (5, 6))], "sync: {sync}");
     }
+}
+
+#[test]
+fn a_new_subsurface_waits_for_a_blocked_parent() {
+    let mut f = Fixture::new();
+    let root = f.surface();
+    root.commit();
+    let (child, subsurface) = f.subsurface(&root);
+    subsurface.set_position(3, 4);
+    subsurface.set_desync();
+    child.attach(Some(&f.buffer((4, 2))), 0, 0);
+    child.commit();
+    let block = f.block(0);
+    root.commit();
+    assert_eq!(f.shown(), [(0, (0, 0))]);
+    f.release(block);
+    assert_eq!(f.shown(), [(0, (0, 0)), (1, (3, 4))]);
+}
+
+#[test]
+fn subsurfaces_are_stacked_with_the_commit_of_their_parent() {
+    let mut f = Fixture::new();
+    let root = f.surface();
+    let (lower, move_up) = f.subsurface(&root);
+    let (upper, move_down) = f.subsurface(&root);
+    root.commit();
+    let before = [(0, (0, 0)), (1, (0, 0)), (2, (0, 0))];
+    assert_eq!(f.shown(), before);
+
+    move_up.place_above(&upper);
+    move_up.set_position(3, 4);
+    move_down.place_below(&root);
+    lower.commit();
+    assert_eq!(f.shown(), before);
+    root.commit();
+    assert_eq!(f.shown(), [(2, (0, 0)), (0, (0, 0)), (1, (3, 4))]);
+}
+
+#[test]
+fn a_subsurface_made_again_does_not_get_the_position_of_the_old_one() {
+    let mut f = Fixture::new();
+    let root = f.surface();
+    let (child, old) = f.subsurface(&root);
+    old.set_position(3, 4);
+    let block = f.block(0);
+    root.commit();
+    f.sync();
+
+    old.destroy();
+    let new = f
+        .subcompositor
+        .get_subsurface(&child, &root, &f.queue.handle(), ());
+    new.set_position(5, 6);
+    f.sync();
+    f.release(block);
+    assert_eq!(f.shown(), [(0, (0, 0))]);
+    assert_eq!(f.location(1), (0, 0).into());
+    root.commit();
+    assert_eq!(f.shown(), [(0, (0, 0)), (1, (5, 6))]);
+}
+
+#[test]
+fn a_destroyed_subsurface_is_gone_at_once() {
+    let mut f = Fixture::new();
+    let root = f.surface();
+    let (_child, subsurface) = f.subsurface(&root);
+    root.commit();
+    assert_eq!(f.shown().len(), 2);
+    subsurface.destroy();
+    assert_eq!(f.shown().len(), 1);
 }
 
 #[test]

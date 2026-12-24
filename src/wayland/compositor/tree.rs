@@ -9,7 +9,7 @@ use crate::{
 use super::{
     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
     cache::MultiCache,
-    handlers::{SubsurfaceCachedState, SubsurfaceLocations, SurfaceUserData, is_effectively_sync},
+    handlers::{Subsurface, SubsurfaceCachedState, SubsurfaceStack, SurfaceUserData, is_effectively_sync},
     transaction::{Blocker, PendingTransaction, TransactionQueue},
 };
 use std::{
@@ -38,9 +38,15 @@ type DestructionHook = dyn Fn(&mut dyn Any, &WlSurface) + Send + Sync;
 ///
 /// Each node also appears within its children list, to allow relative placement
 /// between them.
+///
+/// That list is as the client asked for it last. What is shown, with the order it is shown in, is the
+/// list that the last applied state of the surface had.
 pub(crate) struct PrivateSurfaceData {
     parent: Option<WlSurface>,
+    // how often it became a subsurface, which tells two of the same surface apart
+    times_added: u32,
     children: Vec<WlSurface>,
+    shown_children: Vec<WlSurface>,
     public_data: SurfaceData,
     pending_transaction: PendingTransaction,
     current_txid: Serial,
@@ -54,6 +60,7 @@ impl fmt::Debug for PrivateSurfaceData {
         f.debug_struct("PrivateSurfaceData")
             .field("parent", &self.parent)
             .field("children", &self.children)
+            .field("shown_children", &self.shown_children)
             .field("public_data", &self.public_data)
             .field("pending_transaction", &"...")
             .field("current_txid", &self.current_txid)
@@ -101,7 +108,9 @@ impl PrivateSurfaceData {
     pub fn new() -> Mutex<PrivateSurfaceData> {
         Mutex::new(PrivateSurfaceData {
             parent: None,
+            times_added: 0,
             children: vec![],
+            shown_children: vec![],
             public_data: SurfaceData {
                 role: Default::default(),
                 data_map: Default::default(),
@@ -120,6 +129,7 @@ impl PrivateSurfaceData {
         let mut my_data = Self::lock_user_data(surface);
         debug_assert!(my_data.children.is_empty());
         my_data.children.push(surface.clone());
+        my_data.shown_children.push(surface.clone());
     }
 
     /// Cleans the `as_ref().user_data` of that surface, must be called when it is destroyed
@@ -129,12 +139,12 @@ impl PrivateSurfaceData {
         if let Some(old_parent) = old_parent {
             // We had a parent, lets unregister ourselves from it
             let old_parent_mutex = &old_parent.data::<SurfaceUserData>().unwrap().inner;
-            let mut old_parent_guard = old_parent_mutex.lock().unwrap();
-            old_parent_guard.children.retain(|c| c.id() != surface.id());
+            old_parent_mutex.lock().unwrap().remove_child(surface);
         }
 
         let my_data_mutex = &surface_data.inner;
         let mut my_data = my_data_mutex.lock().unwrap();
+        my_data.shown_children.clear();
         // orphan all our children
         for child in my_data.children.drain(..) {
             let child_mutex = &child.data::<SurfaceUserData>().unwrap().inner;
@@ -273,19 +283,26 @@ impl PrivateSurfaceData {
         let is_sync = is_effectively_sync(surface);
         let children = PrivateSurfaceData::get_children(surface);
         let mut my_data = Self::lock_user_data(surface);
-        // where our children are is state of ours
+        // which children we have, and where, is state of ours
         if !children.is_empty() {
-            let locations = children.iter().map(|child| {
+            let stack = my_data.children.iter().map(|child| {
+                if child == surface {
+                    return Subsurface::Parent;
+                }
                 let child_data = Self::lock_user_data(child);
                 let mut guard = child_data.public_data.cached_state.get::<SubsurfaceCachedState>();
-                (child.clone(), guard.pending().location)
+                Subsurface::Child {
+                    surface: child.clone(),
+                    times_added: child_data.times_added,
+                    location: guard.pending().location,
+                }
             });
-            my_data
+            let stack = SubsurfaceStack(Some(stack.collect()));
+            *my_data
                 .public_data
                 .cached_state
-                .get::<SubsurfaceLocations>()
-                .pending()
-                .0 = locations.collect();
+                .get::<SubsurfaceStack>()
+                .pending() = stack;
         }
         // commit our state
         let current_txid = my_data.current_txid;
@@ -339,23 +356,45 @@ impl PrivateSurfaceData {
         }
     }
 
-    /// Moves the subsurfaces to where the state of the surface that was just applied has them
+    /// Shows the subsurfaces as the state of the surface that was just applied has them
     pub fn place_subsurfaces(surface: &WlSurface) {
-        let locations = Self::with_states(surface, |states| {
-            let has_locations = states.cached_state.has::<SubsurfaceLocations>();
-            has_locations.then(|| {
-                let mut guard = states.cached_state.get::<SubsurfaceLocations>();
-                std::mem::take(&mut guard.current().0)
-            })
-        });
-        for (child, location) in locations.into_iter().flatten() {
-            let child_data = Self::lock_user_data(&child);
-            // it may have become the subsurface of another one while the transaction was blocked
-            if child_data.parent.as_ref() == Some(surface) {
+        let mut my_data = Self::lock_user_data(surface);
+        if !my_data.public_data.cached_state.has::<SubsurfaceStack>() {
+            return;
+        }
+        let stack = my_data
+            .public_data
+            .cached_state
+            .get::<SubsurfaceStack>()
+            .current()
+            .0
+            .take();
+        let Some(stack) = stack else { return };
+        let shown = stack.into_iter().filter_map(|subsurface| match subsurface {
+            Subsurface::Parent => Some(surface.clone()),
+            Subsurface::Child {
+                surface: child,
+                times_added,
+                location,
+            } => {
+                let child_data = Self::lock_user_data(&child);
+                // the subsurface may be gone since the commit, and its surface may be another one by now
+                if child_data.parent.as_ref() != Some(surface) || child_data.times_added != times_added {
+                    return None;
+                }
                 let mut guard = child_data.public_data.cached_state.get::<SubsurfaceCachedState>();
                 guard.current().location = location;
+                drop(guard);
+                drop(child_data);
+                Some(child)
             }
-        }
+        });
+        my_data.shown_children = shown.collect();
+    }
+
+    fn remove_child(&mut self, child: &WlSurface) {
+        self.children.retain(|c| c != child);
+        self.shown_children.retain(|c| c != child);
     }
 
     /// Checks if the first surface is an ancestor of the second
@@ -402,8 +441,9 @@ impl PrivateSurfaceData {
             }
             child_guard.public_data.role = Some(SUBSURFACE_ROLE);
             child_guard.parent = Some(parent.clone());
+            child_guard.times_added += 1;
         }
-        // register child to new parent
+        // register child to new parent, which shows it once it commits
         Self::lock_user_data(parent).children.push(child.clone());
 
         Ok(())
@@ -416,9 +456,7 @@ impl PrivateSurfaceData {
         let old_parent = Self::lock_user_data(child).parent.take();
         // unregister from our parent
         if let Some(old_parent) = old_parent {
-            Self::lock_user_data(&old_parent)
-                .children
-                .retain(|c| c.id() != child.id());
+            Self::lock_user_data(&old_parent).remove_child(child);
         }
     }
 
@@ -427,7 +465,7 @@ impl PrivateSurfaceData {
         Self::lock_user_data(child).parent.clone()
     }
 
-    /// Retrieve the children surface (if any) of this surface
+    /// Retrieve the children surface (if any) of this surface, also those that are not shown yet
     pub fn get_children(parent: &WlSurface) -> Vec<WlSurface> {
         Self::lock_user_data(parent)
             .children
@@ -533,7 +571,7 @@ impl PrivateSurfaceData {
             TraversalAction::DoChildren(t) => {
                 // loop over children
                 if reverse {
-                    for c in data_guard.children.iter().rev() {
+                    for c in data_guard.shown_children.iter().rev() {
                         if c.id() == surface.id() {
                             processor(surface, &data_guard.public_data, initial);
                         } else if !Self::map(c, &t, filter, processor, post_filter, true) {
@@ -541,7 +579,7 @@ impl PrivateSurfaceData {
                         }
                     }
                 } else {
-                    for c in &data_guard.children {
+                    for c in &data_guard.shown_children {
                         if c.id() == surface.id() {
                             processor(surface, &data_guard.public_data, initial);
                         } else if !Self::map(c, &t, filter, processor, post_filter, false) {

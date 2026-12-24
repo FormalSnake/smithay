@@ -546,21 +546,37 @@ impl Cacheable for SubsurfaceCachedState {
     }
 
     fn merge_into(self, _into: &mut Self, _dh: &DisplayHandle) {
-        // The location is part of the parent's state, see `SubsurfaceLocations`.
+        // The location is part of the parent's state, see `SubsurfaceStack`.
     }
 }
 
-/// Where a surface has its subsurfaces, as part of its own state.
-#[derive(Debug, Default)]
-pub(crate) struct SubsurfaceLocations(pub(crate) Vec<(WlSurface, Point<i32, Logical>)>);
+/// An entry in the stack of a surface and its subsurfaces.
+#[derive(Debug)]
+pub(crate) enum Subsurface {
+    /// The surface itself.
+    Parent,
+    Child {
+        surface: WlSurface,
+        /// Which of the subsurfaces the surface has been.
+        times_added: u32,
+        location: Point<i32, Logical>,
+    },
+}
 
-impl Cacheable for SubsurfaceLocations {
+/// The subsurfaces of a surface from the lowest to the highest, as part of its own state. `None` when nothing
+/// new was committed.
+#[derive(Debug, Default)]
+pub(crate) struct SubsurfaceStack(pub(crate) Option<Vec<Subsurface>>);
+
+impl Cacheable for SubsurfaceStack {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         std::mem::take(self)
     }
 
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
-        into.0.extend(self.0);
+        if self.0.is_some() {
+            *into = self;
+        }
     }
 }
 
