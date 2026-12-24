@@ -199,7 +199,7 @@ pub enum BufferAccessError {
     /// This can happen if the client advertized a wrong size
     /// for the memory map.
     ///
-    /// If this error occurs, the client has been killed as a result.
+    /// If this error occurs, the client has been killed as a result, unless it came from a [`BufferMemory`].
     #[error("invalid client buffer")]
     BadMap,
 
@@ -293,6 +293,50 @@ where
             Err(BufferAccessError::BadMap)
         }
     }
+}
+
+/// The memory of a buffer, apart from its `wl_buffer`
+///
+/// It holds nothing of the client's objects, so a thread of its own can read it and drop it, also when the client has
+/// destroyed the `wl_buffer` or the pool, or has resized the pool, in the meantime.
+#[derive(Debug, Clone)]
+pub struct BufferMemory {
+    map: Arc<pool::Map>,
+    data: BufferData,
+}
+
+impl BufferMemory {
+    /// Where the buffer is in the memory
+    pub fn data(&self) -> BufferData {
+        self.data
+    }
+
+    /// Call given closure with the contents of the memory, as [`with_buffer_contents`] does
+    ///
+    /// When the file of the client is too short this returns [`BufferAccessError::BadMap`], once: the memory is all zeroes
+    /// after that. The client has *not* been killed then, which is for the caller to do on the thread that has its objects.
+    ///
+    /// # Safety
+    /// See [`with_buffer_contents`].
+    pub fn with_contents<F, T>(&self, f: F) -> Result<T, BufferAccessError>
+    where
+        F: FnOnce(*const u8, usize, BufferData) -> T,
+    {
+        self.map
+            .with_data(|ptr, len| f(ptr as *const _, len, self.data))
+            .map_err(|()| BufferAccessError::BadMap)
+    }
+}
+
+/// The memory of a buffer, for a thread that is to read it apart from the `wl_buffer`
+pub fn buffer_memory(buffer: &wl_buffer::WlBuffer) -> Result<BufferMemory, BufferAccessError> {
+    let data = buffer
+        .data::<ShmBufferUserData>()
+        .ok_or(BufferAccessError::NotManaged)?;
+    Ok(BufferMemory {
+        map: data.pool.map(),
+        data: data.data,
+    })
 }
 
 /// Returns the bpp of the format

@@ -1,11 +1,11 @@
 use std::{
     cell::Cell,
-    mem,
+    mem::{self, ManuallyDrop},
     num::NonZeroUsize,
     os::unix::io::{AsFd, BorrowedFd, OwnedFd},
     ptr,
     sync::{
-        LazyLock, OnceLock, RwLock,
+        Arc, LazyLock, OnceLock, RwLock,
         mpsc::{Sender, channel},
     },
     thread,
@@ -24,8 +24,8 @@ use tracing::{debug, instrument, trace};
 // frames.
 //
 // To work around this problem, we spawn a separate thread whose sole purpose is dropping stuff we
-// send it through a channel. Conveniently, Pool is already Send, so there's no problem doing this.
-static DROP_THIS: LazyLock<Sender<InnerPool>> = LazyLock::new(|| {
+// send it through a channel.
+static DROP_THIS: LazyLock<Sender<Slow>> = LazyLock::new(|| {
     let (tx, rx) = channel();
     thread::Builder::new()
         .name("Shm dropping thread".to_owned())
@@ -43,30 +43,30 @@ thread_local!(static SIGBUS_GUARD: Cell<(*const MemMap, bool)> = const { Cell::n
 
 static OLD_SIGBUS_HANDLER: OnceLock<libc::sigaction> = OnceLock::new();
 
+enum Slow {
+    Map { _map: MemMap },
+    Fd { _fd: OwnedFd },
+}
+
+/// The file of a client, and the memory it is mapped to.
 #[derive(Debug)]
 pub struct Pool {
-    inner: Option<InnerPool>,
+    map: RwLock<Arc<Map>>,
+    fd: ManuallyDrop<OwnedFd>,
 }
 
+/// The memory of a pool as it was at one moment. A resize of the pool makes a new one and leaves this one to its readers.
 #[derive(Debug)]
-struct InnerPool {
-    map: RwLock<MemMap>,
-    fd: OwnedFd,
-}
-
-// SAFETY: The memmap is owned by the pool and content is only accessible via a reference.
-unsafe impl Send for InnerPool {}
-// SAFETY: The memmap is guarded by a RwLock, meaning no writers may mutate the memmap when it is being read.
-unsafe impl Sync for InnerPool {}
+pub struct Map(ManuallyDrop<MemMap>);
 
 pub enum ResizeError {
     InvalidSize,
     MremapFailed,
 }
 
-impl InnerPool {
+impl Pool {
     #[instrument(level = "trace", skip_all, name = "wayland_shm")]
-    pub fn new(fd: OwnedFd, size: NonZeroUsize) -> Result<InnerPool, OwnedFd> {
+    pub fn new(fd: OwnedFd, size: NonZeroUsize) -> Result<Self, OwnedFd> {
         let memmap = match MemMap::new(fd.as_fd(), size) {
             Ok(memmap) => memmap,
             Err(_) => {
@@ -74,127 +74,94 @@ impl InnerPool {
             }
         };
         trace!(fd = ?fd, size = ?size, "Creating new shm pool");
-        Ok(InnerPool {
-            map: RwLock::new(memmap),
-            fd,
+        Ok(Self {
+            map: RwLock::new(Arc::new(Map(ManuallyDrop::new(memmap)))),
+            fd: ManuallyDrop::new(fd),
         })
     }
 
     pub fn resize(&self, newsize: NonZeroUsize) -> Result<(), ResizeError> {
-        let mut guard = self.map.write().unwrap();
-        let oldsize = guard.size();
+        let oldsize = self.size();
 
         if oldsize > usize::from(newsize) {
             return Err(ResizeError::InvalidSize);
         }
 
         trace!(fd = ?self.fd, oldsize = oldsize, newsize = ?newsize, "Resizing shm pool");
-        guard.remap(self.fd.as_fd(), newsize).map_err(|()| {
+        let memmap = MemMap::new(self.fd.as_fd(), newsize).map_err(|()| {
             debug!(fd = ?self.fd, oldsize = oldsize, newsize = ?newsize, "SHM pool resize failed");
             ResizeError::MremapFailed
-        })
+        })?;
+        *self.map.write().unwrap() = Arc::new(Map(ManuallyDrop::new(memmap)));
+        Ok(())
     }
 
     pub fn size(&self) -> usize {
-        self.map.read().unwrap().size
+        self.map.read().unwrap().0.size()
     }
 
-    #[instrument(level = "trace", skip_all, name = "wayland_shm")]
-    pub fn with_data<T, F: FnOnce(*const u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
-        // Place the sigbus handler
-        unsafe { place_sigbus_handler() };
-
-        let pool_guard = self.map.read().unwrap();
-
-        trace!(fd = ?self.fd, "Buffer access on shm pool");
-
-        // Prepare the access
-        SIGBUS_GUARD.with(|guard| {
-            let (p, _) = guard.get();
-            if !p.is_null() {
-                // Recursive call of this method is not supported
-                panic!("Recursive access to a SHM pool content is not supported.");
-            }
-            guard.set((&*pool_guard as *const MemMap, false))
-        });
-
-        let t = f(pool_guard.ptr as *const _, pool_guard.size);
-
-        // Cleanup Post-access
-        SIGBUS_GUARD.with(|guard| {
-            let (_, triggered) = guard.get();
-            guard.set((ptr::null_mut(), false));
-            if triggered {
-                debug!(fd = ?self.fd, "SIGBUS caught on access on shm pool");
-                Err(())
-            } else {
-                Ok(t)
-            }
-        })
-    }
-
-    #[instrument(level = "trace", skip_all, name = "wayland_shm")]
-    pub fn with_data_mut<T, F: FnOnce(*mut u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
-        // Place the sigbus handler
-        unsafe { place_sigbus_handler() };
-
-        // This is actually a write access.
-        #[allow(clippy::readonly_write_lock)]
-        let pool_guard = self.map.write().unwrap();
-
-        trace!(fd = ?self.fd, "Mutable buffer access on shm pool");
-
-        // Prepare the access
-        SIGBUS_GUARD.with(|guard| {
-            let (p, _) = guard.get();
-            if !p.is_null() {
-                // Recursive call of this method is not supported
-                panic!("Recursive access to a SHM pool content is not supported.");
-            }
-            guard.set((&*pool_guard as *const MemMap, false))
-        });
-
-        let t = f(pool_guard.ptr, pool_guard.size);
-
-        // Cleanup Post-access
-        SIGBUS_GUARD.with(|guard| {
-            let (_, triggered) = guard.get();
-            guard.set((ptr::null_mut(), false));
-            if triggered {
-                debug!(fd = ?self.fd, "SIGBUS caught on access on shm pool");
-                Err(())
-            } else {
-                Ok(t)
-            }
-        })
-    }
-}
-
-impl Pool {
-    pub fn new(fd: OwnedFd, size: NonZeroUsize) -> Result<Self, OwnedFd> {
-        InnerPool::new(fd, size).map(|p| Self { inner: Some(p) })
-    }
-
-    pub fn resize(&self, newsize: NonZeroUsize) -> Result<(), ResizeError> {
-        self.inner.as_ref().unwrap().resize(newsize)
-    }
-
-    pub fn size(&self) -> usize {
-        self.inner.as_ref().unwrap().size()
+    /// The memory as it is now
+    pub fn map(&self) -> Arc<Map> {
+        self.map.read().unwrap().clone()
     }
 
     pub fn with_data<T, F: FnOnce(*const u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
-        self.inner.as_ref().unwrap().with_data(f)
+        self.map().with_data(|ptr, size| f(ptr as *const _, size))
     }
 
     pub fn with_data_mut<T, F: FnOnce(*mut u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
-        self.inner.as_ref().unwrap().with_data_mut(f)
+        self.map().with_data(f)
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        let _ = DROP_THIS.send(self.inner.take().unwrap());
+        // SAFETY: this is the drop, so nothing uses it after this
+        let fd = unsafe { ManuallyDrop::take(&mut self.fd) };
+        let _ = DROP_THIS.send(Slow::Fd { _fd: fd });
+    }
+}
+
+impl Map {
+    /// Fails when the file turned out to be shorter than the pool. What was read is zeroes from there on.
+    #[instrument(level = "trace", skip_all, name = "wayland_shm")]
+    pub fn with_data<T, F: FnOnce(*mut u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
+        // Place the sigbus handler
+        unsafe { place_sigbus_handler() };
+
+        trace!(map = ?self.0, "Buffer access on shm pool");
+
+        // Prepare the access
+        SIGBUS_GUARD.with(|guard| {
+            let (p, _) = guard.get();
+            if !p.is_null() {
+                // Recursive call of this method is not supported
+                panic!("Recursive access to a SHM pool content is not supported.");
+            }
+            guard.set((&*self.0 as *const MemMap, false))
+        });
+
+        let t = f(self.0.ptr, self.0.size);
+
+        // Cleanup Post-access
+        SIGBUS_GUARD.with(|guard| {
+            let (_, triggered) = guard.get();
+            guard.set((ptr::null_mut(), false));
+            if triggered {
+                debug!(map = ?self.0, "SIGBUS caught on access on shm pool");
+                Err(())
+            } else {
+                Ok(t)
+            }
+        })
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        // SAFETY: this is the drop, so nothing uses it after this
+        let map = unsafe { ManuallyDrop::take(&mut self.0) };
+        let _ = DROP_THIS.send(Slow::Map { _map: map });
     }
 }
 
@@ -204,35 +171,17 @@ struct MemMap {
     size: usize,
 }
 
+// SAFETY: The map is owned, and is unmapped with it only.
+unsafe impl Send for MemMap {}
+// SAFETY: Its memory is the client's as well, which can write to it at any time. So it is only given out as a raw pointer.
+unsafe impl Sync for MemMap {}
+
 impl MemMap {
     fn new(fd: BorrowedFd<'_>, size: NonZeroUsize) -> Result<MemMap, ()> {
         Ok(MemMap {
             ptr: unsafe { map(fd, size) }?,
             size: size.into(),
         })
-    }
-
-    fn remap(&mut self, fd: BorrowedFd<'_>, newsize: NonZeroUsize) -> Result<(), ()> {
-        if self.ptr.is_null() {
-            return Err(());
-        }
-        // memunmap cannot fail, as we are unmapping a pre-existing map
-        let _ = unsafe { unmap(self.ptr, self.size) };
-        // remap the fd with the new size
-        match unsafe { map(fd, newsize) } {
-            Ok(ptr) => {
-                // update the parameters
-                self.ptr = ptr;
-                self.size = usize::from(newsize);
-                Ok(())
-            }
-            Err(()) => {
-                // set ourselves in an empty state
-                self.ptr = ptr::null_mut();
-                self.size = 0;
-                Err(())
-            }
-        }
     }
 
     fn size(&self) -> usize {
@@ -250,9 +199,7 @@ impl MemMap {
 
 impl Drop for MemMap {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let _ = unsafe { unmap(self.ptr, self.size) };
-        }
+        let _ = unsafe { unmap(self.ptr, self.size) };
     }
 }
 
@@ -365,4 +312,55 @@ unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
     unsafe { (*info).si_addr as _ }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread};
+
+    use super::*;
+
+    const PAGE: usize = 4096;
+
+    fn pool(file: usize, size: usize) -> Pool {
+        let fd = rustix::fs::memfd_create("pool", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::io::write(&fd, &vec![7; file]).unwrap();
+        Pool::new(fd, NonZeroUsize::new(size).unwrap()).unwrap()
+    }
+
+    fn last(map: &Map) -> Result<u8, ()> {
+        map.with_data(|ptr, size| unsafe { ptr.add(size - 1).read_volatile() })
+    }
+
+    #[test]
+    fn a_file_cut_short_is_an_error_on_another_thread() {
+        let pool = pool(2 * PAGE, 2 * PAGE);
+        let map = pool.map();
+        assert_eq!(last(&map), Ok(7));
+        rustix::fs::ftruncate(&*pool.fd, PAGE as u64).unwrap();
+        // The client can have destroyed everything by now
+        drop(pool);
+        let reader = thread::spawn(move || (last(&map), last(&map)));
+        assert_eq!(reader.join().unwrap(), (Err(()), Ok(0)));
+    }
+
+    #[test]
+    fn a_resize_waits_for_no_reader() {
+        let pool = pool(3 * PAGE, PAGE);
+        let map = pool.map();
+        let ((reading, starts), (resized, goes_on)) = (mpsc::channel(), mpsc::channel());
+        let reader = thread::spawn(move || {
+            map.with_data(|ptr, size| {
+                reading.send(()).unwrap();
+                goes_on.recv().unwrap();
+                (size, unsafe { ptr.add(size - 1).read_volatile() })
+            })
+        });
+        starts.recv().unwrap();
+        assert!(pool.resize(NonZeroUsize::new(3 * PAGE).unwrap()).is_ok());
+        assert_eq!(pool.size(), 3 * PAGE);
+        assert_eq!(last(&pool.map()), Ok(7));
+        resized.send(()).unwrap();
+        assert_eq!(reader.join().unwrap(), Ok((PAGE, 7)));
+    }
 }
