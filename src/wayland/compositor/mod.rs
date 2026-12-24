@@ -590,6 +590,15 @@ pub trait CompositorHandler {
         let _ = parent;
     }
 
+    /// A surface is no subsurface any more, while it and its former parent still exist.
+    ///
+    /// It is unmapped at once, without a commit of the parent, and is no longer among the parent's children when this is
+    /// called. When one of the two surfaces goes first there is only [`destroyed`](Self::destroyed) for that one.
+    fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let _ = surface;
+        let _ = parent;
+    }
+
     /// Surface commit handler
     ///
     /// This is called when any changed state from a commit actually becomes visible.

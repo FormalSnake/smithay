@@ -41,7 +41,7 @@ use wayland_server::{
 
 use super::{
     Blocker, BlockerState, CompositorClientState, CompositorHandler, CompositorState, SubsurfaceCachedState,
-    SurfaceAttributes, TraversalAction, add_blocker, with_states, with_surface_tree_upward,
+    SurfaceAttributes, TraversalAction, add_blocker, get_children, with_states, with_surface_tree_upward,
 };
 use crate::{
     backend::renderer::utils::{RendererSurfaceState, on_commit_buffer_handler, with_renderer_surface_state},
@@ -71,6 +71,8 @@ struct Server {
     seats: SeatState<Self>,
     /// In the order the client made them.
     surfaces: Vec<WlSurface>,
+    /// What was a subsurface of what, and how many children the parent had when the handler was told.
+    unmapped: Vec<(WlSurface, WlSurface, usize)>,
 }
 
 impl CompositorHandler for Server {
@@ -82,6 +84,10 @@ impl CompositorHandler for Server {
     }
     fn new_surface(&mut self, surface: &WlSurface) {
         self.surfaces.push(surface.clone());
+    }
+    fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let children = get_children(parent).len();
+        self.unmapped.push((surface.clone(), parent.clone(), children));
     }
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
@@ -173,6 +179,7 @@ impl Fixture {
             shm: ShmState::new::<Server>(&dh, []),
             seats: SeatState::new(),
             surfaces: Vec::new(),
+            unmapped: Vec::new(),
         };
         ViewporterState::new::<Server>(&dh);
         FractionalScaleManagerState::new::<Server>(&dh);
@@ -427,6 +434,27 @@ fn a_destroyed_subsurface_is_gone_at_once() {
     assert_eq!(f.shown().len(), 2);
     subsurface.destroy();
     assert_eq!(f.shown().len(), 1);
+    let surfaces = &f.server.surfaces;
+    let unmapped = [(surfaces[1].clone(), surfaces[0].clone(), 0)];
+    assert_eq!(f.server.unmapped, unmapped);
+}
+
+#[test]
+fn a_subsurface_that_outlives_a_surface_is_not_told_of_again() {
+    for parent_first in [true, false] {
+        let mut f = Fixture::new();
+        let root = f.surface();
+        let (child, subsurface) = f.subsurface(&root);
+        root.commit();
+        if parent_first {
+            root.destroy();
+        } else {
+            child.destroy();
+        }
+        subsurface.destroy();
+        assert_eq!(f.error(), None);
+        assert!(f.server.unmapped.is_empty(), "parent first: {parent_first}");
+    }
 }
 
 #[test]
