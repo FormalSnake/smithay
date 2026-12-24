@@ -1,5 +1,9 @@
-use drm::{Device as BasicDevice, control::Device as ControlDevice};
+use drm::{
+    Device as BasicDevice,
+    control::{Device as ControlDevice, framebuffer},
+};
 use std::{
+    io,
     os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd},
     sync::{Arc, Weak},
 };
@@ -101,6 +105,26 @@ impl DrmDeviceFd {
     /// Returns the `dev_t` of the underlying device
     pub fn dev_id(&self) -> rustix::io::Result<libc::dev_t> {
         Ok(rustix::fs::fstat(&self.0.fd)?.st_rdev)
+    }
+
+    /// Lets go of a framebuffer, which stays on the planes that still show it until something else is there.
+    ///
+    /// `RMFB` would switch those planes off, and take the locks of all outputs for that, so it waits for as long as a mode is
+    /// set on any of them. It is only used where the kernel is older than 6.8 and has no `CLOSEFB`.
+    pub fn close_framebuffer(&self, fb: framebuffer::Handle) -> io::Result<()> {
+        const CLOSEFB: rustix::ioctl::Opcode =
+            rustix::ioctl::opcode::read_write::<drm_sys::drm_mode_closefb>(drm_sys::DRM_IOCTL_BASE, 0xD0);
+        let mut close = drm_sys::drm_mode_closefb {
+            fb_id: fb.into(),
+            pad: 0,
+        };
+        // SAFETY: the opcode is the one of this struct, which is all that the kernel reads and writes.
+        let closed =
+            unsafe { rustix::ioctl::ioctl(self, rustix::ioctl::Updater::<CLOSEFB, _>::new(&mut close)) };
+        match closed {
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOTTY) => self.destroy_framebuffer(fb),
+            other => other.map_err(Into::into),
+        }
     }
 
     /// Returns a weak reference to the underlying device
