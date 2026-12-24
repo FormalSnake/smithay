@@ -624,6 +624,8 @@ pub fn default_action_chooser(available: WlDndAction, preferred: WlDndAction) ->
 /// Set the data device focus to a certain client for a given seat
 ///
 /// If the focus is different from the existing focus, the current selection will be offered to the client.
+/// It is offered to the same client again when this ends an [`offer_data_device_paste`], so call this for
+/// every change of the focused surface.
 #[instrument(name = "wayland_data_device", level = "debug", skip(dh, seat, client), fields(seat = seat.name(), client = ?client.as_ref().map(|c| c.id())))]
 pub fn set_data_device_focus<D>(dh: &DisplayHandle, seat: &Seat<D>, client: Option<Client>)
 where
@@ -670,6 +672,55 @@ pub fn set_data_device_selection<D>(
     seat_data
         .borrow_mut()
         .set_clipboard_selection::<D>(dh, Some(selection));
+}
+
+/// Offer the client with data device focus something of the compositor's to paste, in place of
+/// the selection
+///
+/// The seat's selection stays as it is: its owner is not cancelled, and neither data control
+/// clients such as a clipboard history nor [`SelectionHandler::new_selection`] hear of this. A
+/// compositor can so insert text into a client without text-input: offer it and send the client
+/// its paste shortcut. [`SelectionHandler::send_selection`] with `user_data` asks for the data.
+///
+/// The offer ends with a new selection and with the next [`set_data_device_focus`], also when
+/// that names the same client. Until then it is the client's clipboard, so call
+/// [`end_data_device_paste`] at the user's next key press or button. A client that has read the
+/// offer once can read it again, so that call is no sign to end it.
+///
+/// Returns `false`, and offers nothing, if there is no focused client, if it has no data device,
+/// or if it owns the selection itself. GTK, Qt and Chromium ignore offers while they own the
+/// selection and would paste their own copy. Such a client can be typed into with
+/// [`KeyboardHandle::inject_text_keysyms`](crate::input::keyboard::KeyboardHandle::inject_text_keysyms).
+#[instrument(name = "wayland_data_device", level = "debug", skip(dh, seat, user_data), fields(seat = seat.name()))]
+pub fn offer_data_device_paste<D>(
+    dh: &DisplayHandle,
+    seat: &Seat<D>,
+    mime_types: Vec<String>,
+    user_data: D::SelectionUserData,
+) -> bool
+where
+    D: SeatHandler + DataDeviceHandler + 'static,
+{
+    let Some(seat_data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() else {
+        return false;
+    };
+    let source = CompositorSelectionProvider {
+        ty: SelectionTarget::Clipboard,
+        mime_types,
+        user_data,
+    };
+    seat_data.borrow_mut().offer_paste::<D>(dh, source)
+}
+
+/// Give the focused client the seat's selection again after [`offer_data_device_paste`]
+#[instrument(name = "wayland_data_device", level = "debug", skip_all, fields(seat = seat.name()))]
+pub fn end_data_device_paste<D>(dh: &DisplayHandle, seat: &Seat<D>)
+where
+    D: SeatHandler + DataDeviceHandler + 'static,
+{
+    if let Some(seat_data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
+        seat_data.borrow_mut().end_paste::<D>(dh);
+    }
 }
 
 /// Errors happening when requesting selection contents
@@ -844,3 +895,6 @@ mod handlers {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
