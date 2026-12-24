@@ -1479,7 +1479,6 @@ impl ExportMem for GlesRenderer {
                 layout,
                 ptr::null_mut(),
             );
-            self.gl.ReadBuffer(ffi::NONE);
             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, 0);
             self.gl.GetError()
         };
@@ -1545,7 +1544,6 @@ impl ExportMem for GlesRenderer {
                 layout,
                 ptr::null_mut(),
             );
-            self.gl.ReadBuffer(ffi::NONE);
             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, 0);
             self.gl.GetError()
         };
@@ -3727,5 +3725,42 @@ mod context_activation_tests {
 
         unsafe { renderer.egl_context().make_current().unwrap() };
         assert_eq!(unsafe { renderer.gl.IsTexture(texture_id) }, ffi::FALSE);
+    }
+
+    /// A texture keeps its framebuffer object, so what a read leaves in it is there at the next use.
+    #[test]
+    fn texture_can_be_blitted_after_its_pixels_were_read() {
+        let mut renderer = test_renderer();
+        let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
+        let size = Size::from((2, 1));
+        let (all, on_target) = (Rectangle::from_size(size), Rectangle::from_size((2, 1).into()));
+        for by_texture in [false, true] {
+            let mut read = renderer
+                .import_memory(&pixels, Fourcc::Abgr8888, size, false)
+                .unwrap();
+            if by_texture {
+                renderer.copy_texture(&read, all, Fourcc::Abgr8888).unwrap();
+            } else {
+                let target = renderer.bind(&mut read).unwrap();
+                renderer.copy_framebuffer(&target, all, Fourcc::Abgr8888).unwrap();
+            }
+
+            let mut copy: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, size).unwrap();
+            {
+                let from = renderer.bind(&mut read).unwrap();
+                let mut to = renderer.bind(&mut copy).unwrap();
+                renderer
+                    .blit(&from, &mut to, on_target, on_target, TextureFilter::Nearest)
+                    .unwrap()
+                    .wait()
+                    .unwrap();
+            }
+            let copied = renderer.copy_texture(&copy, all, Fourcc::Abgr8888).unwrap();
+            assert_eq!(
+                renderer.map_texture(&copied).unwrap(),
+                pixels,
+                "by texture: {by_texture}"
+            );
+        }
     }
 }
