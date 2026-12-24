@@ -283,12 +283,13 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-        if let Some(release_point) = &cached.pending().release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
-        }
-        if let Some(release_point) = &cached.current().release_point {
+        let mut release_points = vec![
+            cached.pending().release_point.take(),
+            cached.current().release_point.take(),
+        ];
+        // a blocker may still hold commits back, and nothing applies them any more
+        release_points.extend(cached.take_cached().map(|state| state.release_point));
+        for release_point in release_points.into_iter().flatten() {
             if let Err(err) = release_point.signal() {
                 tracing::error!("Failed to signal syncobj release point: {}", err);
             }
@@ -328,21 +329,28 @@ where
                     return;
                 }
                 let commit_hook_id = compositor::add_pre_commit_hook::<D, _>(&surface, commit_hook);
-                let destruction_hook_id =
-                    compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
                 let syncobj_surface = data_init.init::<_, _>(
                     id,
                     DrmSyncobjSurfaceData {
                         surface: surface.downgrade(),
                         commit_hook_id,
-                        destruction_hook_id,
                     },
                 );
-                with_states(&surface, |states| {
-                    states
+                let is_first = with_states(&surface, |states| {
+                    let is_first = states
                         .data_map
-                        .insert_if_missing(|| RefCell::new(Some(syncobj_surface)))
+                        .insert_if_missing(|| RefCell::new(None::<WpLinuxDrmSyncobjSurfaceV1>));
+                    *states
+                        .data_map
+                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+                        .unwrap()
+                        .borrow_mut() = Some(syncobj_surface);
+                    is_first
                 });
+                // it outlives the object, whose points may be in commits that are not applied yet
+                if is_first {
+                    compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
+                }
             }
             wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
                 if let Some(state) = state.drm_syncobj_state() {
@@ -382,7 +390,6 @@ where
 pub struct DrmSyncobjSurfaceData {
     surface: WlWeak<WlSurface>,
     commit_hook_id: HookId,
-    destruction_hook_id: HookId,
 }
 
 impl<D> Dispatch2<WpLinuxDrmSyncobjSurfaceV1, D> for DrmSyncobjSurfaceData
@@ -402,7 +409,6 @@ where
             wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
                 if let Ok(surface) = self.surface.upgrade() {
                     compositor::remove_pre_commit_hook(&surface, &self.commit_hook_id);
-                    compositor::remove_destruction_hook(&surface, &self.destruction_hook_id);
                     with_states(&surface, |states| {
                         *states
                             .data_map

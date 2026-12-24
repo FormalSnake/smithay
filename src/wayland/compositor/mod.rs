@@ -661,6 +661,13 @@ impl CompositorClientState {
         }
     }
 
+    /// How many commits of this client wait for a blocker, or for an earlier commit that does.
+    ///
+    /// Every further commit looks through all of them, and nothing else limits how many there are.
+    pub fn held_commits(&self) -> usize {
+        self.queue.lock().unwrap().as_ref().map_or(0, |queue| queue.len())
+    }
+
     /// Set an additionally mapping between smithay's `Logical` coordinate space
     /// and this clients logical coordinate space.
     ///

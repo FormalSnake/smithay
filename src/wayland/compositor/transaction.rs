@@ -291,6 +291,10 @@ impl TransactionQueue {
         self.transactions.push(t);
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.transactions.len()
+    }
+
     pub(crate) fn take_ready(&mut self) -> Vec<Transaction> {
         // FIXME: Get rid of this allocation here
         let mut ready_transactions = Vec::new();

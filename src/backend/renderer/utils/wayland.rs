@@ -163,7 +163,13 @@ impl RendererSurfaceState {
                 }
                 self.buffer_has_alpha = buffer_has_alpha(&buffer);
 
-                if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
+                // the same buffer with points of its own is another use of it, which ends at its own release point
+                #[cfg(feature = "backend_drm")]
+                let has_points = syncobj_state.release_point.is_some();
+                #[cfg(not(feature = "backend_drm"))]
+                let has_points = false;
+
+                if has_points || !self.buffer.as_ref().is_some_and(|b| b == buffer) {
                     self.buffer = Some(Buffer {
                         inner: Arc::new(InnerBuffer {
                             buffer,

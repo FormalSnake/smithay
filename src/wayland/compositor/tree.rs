@@ -163,6 +163,12 @@ impl PrivateSurfaceData {
         if let Some(BufferAssignment::NewBuffer(buffer)) = guard.pending().buffer.take() {
             buffer.release();
         };
+        // a blocker may still hold commits back, and nothing applies them any more
+        for state in guard.take_cached() {
+            if let Some(BufferAssignment::NewBuffer(buffer)) = state.buffer {
+                buffer.release();
+            }
+        }
 
         let hooks = my_data.destruction_hooks.clone();
         // don't hold the mutex while the hooks are invoked

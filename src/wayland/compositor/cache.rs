@@ -90,6 +90,11 @@ impl<T> CachedState<T> {
     pub fn pending(&mut self) -> &mut T {
         &mut self.pending
     }
+
+    /// Takes the states that were committed and not applied, the oldest first
+    pub(crate) fn take_cached(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.cache.drain(..).map(|(_, state)| state)
+    }
 }
 
 trait Cache: Downcast {
