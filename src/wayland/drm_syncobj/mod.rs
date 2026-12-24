@@ -96,6 +96,8 @@ pub struct DrmSyncobjCachedState {
     pub acquire_point: Option<DrmSyncPoint>,
     /// Timeline point to be signaled when server is done with buffer
     pub release_point: Option<DrmSyncPoint>,
+    /// The commit attaches a buffer or takes the one there is away, with points or without
+    replaces_buffer: bool,
 }
 
 impl Cacheable for DrmSyncobjCachedState {
@@ -103,18 +105,19 @@ impl Cacheable for DrmSyncobjCachedState {
         Self {
             acquire_point: self.acquire_point.take(),
             release_point: self.release_point.take(),
+            replaces_buffer: std::mem::take(&mut self.replaces_buffer),
         }
     }
 
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
-        if self.acquire_point.is_some() && self.release_point.is_some() {
+        if self.replaces_buffer {
+            // nothing has used the buffer these belong to
             if let Some(release_point) = &into.release_point {
                 if let Err(err) = release_point.signal() {
                     tracing::error!("Failed to signal syncobj release point: {}", err);
                 }
             }
-            into.acquire_point = self.acquire_point;
-            into.release_point = self.release_point;
+            *into = self;
         }
     }
 }
@@ -280,6 +283,22 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
     });
 }
 
+fn assignment_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface: &WlSurface) {
+    compositor::with_states(surface, |states| {
+        let replaces_buffer = states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .pending()
+            .buffer
+            .is_some();
+        states
+            .cached_state
+            .get::<DrmSyncobjCachedState>()
+            .pending()
+            .replaces_buffer = replaces_buffer;
+    });
+}
+
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
@@ -347,8 +366,9 @@ where
                         .borrow_mut() = Some(syncobj_surface);
                     is_first
                 });
-                // it outlives the object, whose points may be in commits that are not applied yet
+                // they outlive the object, whose points may be in commits that are not applied yet
                 if is_first {
+                    compositor::add_pre_commit_hook::<D, _>(&surface, assignment_hook);
                     compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
                 }
             }
