@@ -577,6 +577,8 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
 #[derive(Debug)]
 struct FrameState<B: Buffer, F: Framebuffer> {
     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
+    /// Set with [`FrameFlags::SKIP_TESTS`]
+    skip_tests: bool,
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
@@ -641,6 +643,7 @@ impl<B: Buffer, F: Framebuffer> Clone for FrameState<B, F> {
     fn clone(&self) -> Self {
         Self {
             planes: self.planes.clone(),
+            skip_tests: self.skip_tests,
         }
     }
 }
@@ -662,7 +665,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 .map(|info| (info.handle, PlaneState::default())),
         );
 
-        FrameState { planes: tmp }
+        FrameState {
+            planes: tmp,
+            skip_tests: false,
+        }
     }
 }
 
@@ -716,19 +722,8 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         allow_modeset: bool,
         allow_partial_update: bool,
     ) -> Result<(), DrmError> {
-        let needs_test = self.planes.iter().any(|(_, state)| state.needs_test);
-        let is_fully_compatible = self.planes.iter().all(|(handle, state)| {
-            previous_frame
-                .plane_state(*handle)
-                .map(|other| state.is_compatible(other))
-                .unwrap_or(false)
-        });
-
-        if allow_partial_update && (!needs_test || is_fully_compatible) {
-            trace!("skipping fully compatible state test");
-            self.planes
-                .iter_mut()
-                .for_each(|(_, state)| state.needs_test = false);
+        if self.goes_untested(previous_frame, allow_partial_update) {
+            trace!("skipping state test");
             return Ok(());
         }
 
@@ -744,6 +739,25 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         }
 
         res
+    }
+
+    /// Whether the frame can be committed without a test of all of it, and marks it so
+    fn goes_untested(&mut self, previous_frame: &Self, allow_partial_update: bool) -> bool {
+        let needs_test = self.planes.iter().any(|(_, state)| state.needs_test);
+        let is_fully_compatible = self.planes.iter().all(|(handle, state)| {
+            previous_frame
+                .plane_state(*handle)
+                .map(|other| state.is_compatible(other))
+                .unwrap_or(false)
+        });
+
+        let untested = self.skip_tests || (allow_partial_update && (!needs_test || is_fully_compatible));
+        if untested {
+            self.planes
+                .iter_mut()
+                .for_each(|(_, state)| state.needs_test = false);
+        }
+        untested
     }
 
     #[profiling::function]
@@ -1057,6 +1071,15 @@ bitflags::bitflags! {
         const ALLOW_CURSOR_PLANE_SCANOUT = 8;
         /// Return `EmptyFrame`, if only the cursor plane would have been updated
         const SKIP_CURSOR_ONLY_UPDATES = 16;
+        /// Ask the kernel nothing. An element only gets a plane that the last frame had in the same configuration, and
+        /// everything else is rendered.
+        ///
+        /// A test takes the locks of all outputs, for which it waits while another thread sets a mode. A frame without
+        /// it can be refused when it is queued, and the one after that should be rendered without any scanout.
+        ///
+        /// Not for a frame that sets a mode or follows a reset of the state: [`DrmSurface::commit`] tests such a frame by
+        /// itself.
+        const SKIP_TESTS = 32;
         /// Allow to realize the frame by assigning elements on any plane
         const ALLOW_SCANOUT = Self::ALLOW_PRIMARY_PLANE_SCANOUT.bits() | Self::ALLOW_OVERLAY_PLANE_SCANOUT.bits() | Self::ALLOW_CURSOR_PLANE_SCANOUT.bits();
         /// Safe default set of flags
@@ -1843,6 +1866,7 @@ where
 
             // This will create an empty frame state, all planes are skipped by default
             let mut next_frame_state = FrameState::from_planes(self.surface.plane(), &self.planes);
+            next_frame_state.skip_tests = frame_flags.contains(FrameFlags::SKIP_TESTS);
 
             // We want to set skip to false on all planes that previously had something assigned so that
             // they get cleared when they are not longer used
@@ -3555,6 +3579,22 @@ where
             return Some(plane_info.into());
         }
 
+        // Without a test only a picture of the same size can take the place of the one that is there
+        let has_cursor = previous_element_state.is_some_and(|state| state.cursor_size.is_some());
+        if frame_state.skip_tests
+            && !(has_cursor
+                && previous_state
+                    .plane_state(plane_info.handle)
+                    .and_then(|state| state.config.as_ref())
+                    .is_some_and(|config| config.properties.dst.size == cursor_plane_size))
+        {
+            trace!(
+                "skipping element on cursor {:?}, it needs a test",
+                plane_info.handle
+            );
+            return None;
+        }
+
         trace!(
             "trying to render element {:?} on cursor {:?}",
             element.id(),
@@ -3775,6 +3815,12 @@ where
         let res = if is_compatible {
             frame_state.set_state(plane_info.handle, plane_state);
             true
+        } else if frame_state.skip_tests {
+            trace!(
+                "skipping element on cursor {:?}, it needs a test",
+                plane_info.handle
+            );
+            return None;
         } else {
             frame_state
                 .test_state(
@@ -4397,6 +4443,12 @@ where
             );
             frame_state.set_state(plane.handle, plane_state);
             true
+        } else if frame_state.skip_tests {
+            trace!(
+                "skipping element {:?} on {:?}, it needs a test",
+                element_id, plane.handle
+            );
+            return Err(None);
         } else {
             frame_state
                 .test_state(

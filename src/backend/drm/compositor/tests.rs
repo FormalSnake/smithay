@@ -101,3 +101,27 @@ fn y_inverted_dmabuf_is_flipped() {
         );
     }
 }
+
+/// A frame with one plane that changed in a way that asks for a test.
+fn changed(skip_tests: bool) -> FrameState<GbmBuffer, TestFramebuffer> {
+    let state = PlaneState {
+        needs_test: true,
+        ..Default::default()
+    };
+    let mut planes = SmallVec::new();
+    planes.push((drm::control::from_u32(1).unwrap(), state));
+    FrameState { planes, skip_tests }
+}
+
+#[test]
+fn skip_tests_leaves_nothing_to_test() {
+    let previous = changed(false);
+
+    let mut tested = changed(false);
+    assert!(!tested.goes_untested(&previous, false));
+    assert!(tested.planes[0].1.needs_test);
+
+    let mut untested = changed(true);
+    assert!(untested.goes_untested(&previous, false));
+    assert!(!untested.planes[0].1.needs_test);
+}
