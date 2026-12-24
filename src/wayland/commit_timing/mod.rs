@@ -186,7 +186,7 @@ where
         &self,
         _state: &mut D,
         _client: &wayland_server::Client,
-        _resource: &WpCommitTimingManagerV1,
+        resource: &WpCommitTimingManagerV1,
         request: wp_commit_timing_manager_v1::Request,
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
@@ -203,7 +203,7 @@ where
 
                 // The protocol mandates that only a single commit timer object is associated with a surface at all times
                 if has_active_commit_timer {
-                    surface.post_error(
+                    resource.post_error(
                         wp_commit_timing_manager_v1::Error::CommitTimerExists,
                         "the surface has already a commit timer object associated",
                     );
@@ -283,6 +283,14 @@ where
                     );
                     return;
                 };
+
+                if tv_nsec >= 1_000_000_000 {
+                    resource.post_error(
+                        wp_commit_timer_v1::Error::InvalidTimestamp,
+                        "a second has only 1000000000 nanoseconds",
+                    );
+                    return;
+                }
 
                 let tv_sec = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
 
