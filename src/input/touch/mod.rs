@@ -692,16 +692,12 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
     }
 
     fn cancel(&mut self, data: &mut D, seat: &Seat<D>) {
-        let Some(marker) = self.pending_frame.take() else {
-            tracing::warn!("cancel called without prior events");
-            return;
-        };
+        // Unlike a frame it is also for the points without an event since the last one: all of them are over.
+        let marker = self.frame_marker();
+        self.pending_frame = None;
 
         for state in self.focus.values_mut() {
-            if state.current.map(|c| c == state.pending).unwrap_or(false) {
-                continue;
-            }
-
+            state.pending = marker;
             state.current = Some(marker);
 
             if let Some((focus, _)) = state.focus.take() {
