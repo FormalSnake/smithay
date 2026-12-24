@@ -1034,7 +1034,10 @@ impl AtomicDrmSurface {
         };
 
         // Re-initialize the mode blob which might got lost after suspend/resume
-        let pending = self.pending.read().unwrap();
+        // A write lock although nothing in it is changed: a commit or a test on another thread holds a read lock until
+        // the kernel has its request, which names the blob that is destroyed here.
+        #[allow(clippy::readonly_write_lock)]
+        let pending = self.pending.write().unwrap();
         let blob = ModeBlob::new(&self.fd, &pending.mode)?;
         *self.blob.lock().unwrap() = blob;
 
