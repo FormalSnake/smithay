@@ -15,7 +15,7 @@ use super::{
 use std::{
     any::Any,
     fmt,
-    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 use wayland_server::{
     DisplayHandle, Resource,
@@ -104,6 +104,12 @@ pub enum TraversalAction<T> {
     Break,
 }
 
+/// Locks the state of a surface, also after a panic while it was held. A compositor that catches one still has to
+/// remove the surface, and each write through this lock leaves the tree in order.
+fn lock(data: &Mutex<PrivateSurfaceData>) -> MutexGuard<'_, PrivateSurfaceData> {
+    data.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl PrivateSurfaceData {
     pub fn new() -> Mutex<PrivateSurfaceData> {
         Mutex::new(PrivateSurfaceData {
@@ -135,15 +141,15 @@ impl PrivateSurfaceData {
     /// Cleans the `as_ref().user_data` of that surface, must be called when it is destroyed
     pub fn cleanup<D: 'static>(state: &mut D, surface_data: &SurfaceUserData, surface: &WlSurface) {
         // Don't hold the lock on `surface_data.inner`, while also locking the parent
-        let old_parent = surface_data.inner.lock().unwrap().parent.take();
+        let old_parent = lock(&surface_data.inner).parent.take();
         if let Some(old_parent) = old_parent {
             // We had a parent, lets unregister ourselves from it
             let old_parent_mutex = &old_parent.data::<SurfaceUserData>().unwrap().inner;
-            old_parent_mutex.lock().unwrap().remove_child(surface);
+            lock(old_parent_mutex).remove_child(surface);
         }
 
         let my_data_mutex = &surface_data.inner;
-        let mut my_data = my_data_mutex.lock().unwrap();
+        let mut my_data = lock(my_data_mutex);
         my_data.shown_children.clear();
         // orphan all our children
         for child in my_data.children.drain(..) {
@@ -153,7 +159,7 @@ impl PrivateSurfaceData {
                 continue;
             }
 
-            let mut child_guard = child_mutex.lock().unwrap();
+            let mut child_guard = lock(child_mutex);
             child_guard.parent = None;
         }
         let mut guard = my_data.public_data.cached_state.get::<SurfaceAttributes>();
@@ -180,7 +186,7 @@ impl PrivateSurfaceData {
     }
 
     pub fn lock_user_data(surface: &WlSurface) -> MutexGuard<'_, PrivateSurfaceData> {
-        surface.data::<SurfaceUserData>().unwrap().inner.lock().unwrap()
+        lock(&surface.data::<SurfaceUserData>().unwrap().inner)
     }
 
     pub fn set_role(surface: &WlSurface, role: &'static str) -> Result<(), AlreadyHasRole> {
