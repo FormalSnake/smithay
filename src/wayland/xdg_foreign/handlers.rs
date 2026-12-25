@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use wayland_protocols::xdg::foreign::zv2::server::{
     zxdg_exported_v2::{self, ZxdgExportedV2},
@@ -75,7 +75,7 @@ where
                     handle,
                     ExportedState {
                         exported_surface: surface,
-                        requested_child: None,
+                        children: HashMap::new(),
                         imported_by: HashSet::new(),
                     },
                 );
@@ -217,7 +217,8 @@ where
                         return;
                     }
 
-                    exported_state.requested_child = Some((child.clone(), resource.clone()));
+                    exported_state.children.retain(|child, _| child.is_alive());
+                    exported_state.children.insert(child.clone(), resource.clone());
 
                     if changed {
                         if let Some(toplevel) = state
@@ -274,41 +275,32 @@ pub(super) fn invalidate_relationship_for<D>(
         return;
     };
 
-    let Some((requested_child, requested_by)) = exported_state.requested_child.as_ref() else {
-        return;
-    };
+    let parent = exported_state.exported_surface.clone();
+    let children: Vec<_> = exported_state
+        .children
+        .extract_if(|_, imported| invalidate_for.is_none_or(|resource| resource == imported))
+        .map(|(child, _)| child)
+        .collect();
 
-    if let Some(invalidate_for) = invalidate_for {
-        if invalidate_for != requested_by {
-            return;
-        }
-    }
+    for child in children {
+        let changed = compositor::with_states(&child, |states| {
+            let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else {
+                return false;
+            };
 
-    let mut changed = false;
-    compositor::with_states(requested_child, |states| {
-        let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else {
-            return;
-        };
+            data.lock().unwrap().parent.take_if(|of| *of == parent).is_some()
+        });
 
-        let data = &mut *data.lock().unwrap();
-        if data.parent.as_ref() == Some(&exported_state.exported_surface) {
-            data.parent = None;
-            changed = true;
-        }
-    });
-
-    let requested_child = requested_child.clone();
-    exported_state.requested_child = None;
-
-    if changed {
-        if let Some(toplevel) = state
-            .xdg_shell_state()
-            .toplevel_surfaces()
-            .iter()
-            .find(|toplevel| *toplevel.wl_surface() == requested_child)
-            .cloned()
-        {
-            XdgShellHandler::parent_changed(state, toplevel);
+        if changed {
+            if let Some(toplevel) = state
+                .xdg_shell_state()
+                .toplevel_surfaces()
+                .iter()
+                .find(|toplevel| *toplevel.wl_surface() == child)
+                .cloned()
+            {
+                XdgShellHandler::parent_changed(state, toplevel);
+            }
         }
     }
 }

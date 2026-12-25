@@ -103,7 +103,8 @@ pub struct XdgImportedUserData {
 #[derive(Debug)]
 struct ExportedState {
     exported_surface: WlSurface,
-    requested_child: Option<(WlSurface, ZxdgImportedV2)>,
+    /// The surfaces that were made children of it, each with the import that did so last.
+    children: HashMap<WlSurface, ZxdgImportedV2>,
     imported_by: HashSet<ZxdgImportedV2>,
 }
 
@@ -161,7 +162,7 @@ impl XdgForeignState {
             handle.clone(),
             ExportedState {
                 exported_surface: toplevel.wl_surface().clone(),
-                requested_child: None,
+                children: HashMap::new(),
                 imported_by: HashSet::new(),
             },
         );
