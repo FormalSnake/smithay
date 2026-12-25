@@ -12,7 +12,6 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{zwp_input_method_manag
 use wayland_server::{
     Display,
     backend::{ClientData, ClientId, DisconnectReason},
-    protocol::wl_surface::WlSurface,
 };
 
 use super::*;
@@ -74,14 +73,17 @@ impl TextInputActivation for Server {
     fn deactivated(&mut self) {
         self.deactivated += 1;
     }
+    fn input_method_may_use(&mut self, _: &WlSurface, _: ContentHint, purpose: ContentPurpose) -> bool {
+        purpose != ContentPurpose::Password
+    }
 }
 impl crate::wayland::pointer_constraints::PointerConstraintsHandler for Server {}
 
 crate::delegate_dispatch2!(Server);
 
-/// The `zwp_text_input_v3` events a client got, in order.
+/// The `zwp_text_input_v3` events a client got, in order, and those of its `zwp_input_method_v2`.
 #[derive(Default)]
-struct App(Vec<String>);
+struct App(Vec<String>, Vec<String>);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
     fn event(
@@ -115,12 +117,32 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for App {
     }
 }
 
+impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &zwp_input_method_v2::ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_input_method_v2::Event;
+        app.1.push(match event {
+            Event::Activate => "activate".into(),
+            Event::Deactivate => "deactivate".into(),
+            Event::Done => "done".into(),
+            Event::SurroundingText { text, .. } => format!("text {text}"),
+            Event::ContentType { purpose, .. } => format!("{:?}", purpose.into_result().unwrap()),
+            event => format!("{event:?}"),
+        });
+    }
+}
+
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(App: ignore zwp_input_method_manager_v2::ZwpInputMethodManagerV2);
-delegate_noop!(App: ignore zwp_input_method_v2::ZwpInputMethodV2);
 
 /// A server with a seat whose compositor is the input method, and one client with a focused
 /// surface. The client side runs on a thread of its own only while it connects.
@@ -201,6 +223,19 @@ impl Fixture {
     fn events(&mut self) -> Vec<String> {
         self.roundtrip();
         std::mem::take(&mut self.app.0)
+    }
+
+    fn heard_by_input_method(&mut self) -> Vec<String> {
+        self.roundtrip();
+        std::mem::take(&mut self.app.1)
+    }
+
+    fn input_method(&mut self) -> zwp_input_method_v2::ZwpInputMethodV2 {
+        let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 =
+            self.globals.bind(&self.queue.handle(), 1..=1, ()).unwrap();
+        let input_method = manager.get_input_method(&self.client_seat(), &self.queue.handle(), ());
+        self.events();
+        input_method
     }
 
     fn client_seat(&self) -> wl_seat::WlSeat {
@@ -371,4 +406,119 @@ fn compositor_reads_caret_and_content_type() {
     let keyboard = f.seat.get_keyboard().unwrap();
     keyboard.set_focus(&mut f.server, None, SERIAL_COUNTER.next_serial());
     assert_eq!(f.seat.text_input().text_field(), None);
+}
+
+const NOTHING: [&str; 0] = [];
+
+#[test]
+fn an_input_method_neither_hears_of_a_withheld_field_nor_writes_into_it() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    f.events();
+    f.heard_by_input_method();
+
+    field.enable();
+    field.set_surrounding_text("secret".into(), 6, 6);
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    assert_eq!(f.heard_by_input_method(), NOTHING);
+    let known = f.seat.text_input().text_field().unwrap();
+    assert_eq!(known.content_purpose, ContentPurpose::Password);
+
+    // A commit that does not repeat the content type is one of the same field.
+    field.set_surrounding_text("secrets".into(), 7, 7);
+    field.commit();
+    assert_eq!(f.heard_by_input_method(), NOTHING);
+
+    let write = |f: &mut Fixture| {
+        input_method.set_preedit_string("a".into(), 0, 1);
+        input_method.commit_string("b".into());
+        input_method.delete_surrounding_text(1, 0);
+        input_method.commit(0);
+        f.events()
+    };
+    assert_eq!(write(&mut f), NOTHING);
+    f.seat
+        .text_input()
+        .with_active_text_input(|ti, _| ti.commit_string(Some("🦀".into())));
+    f.seat.text_input().done(false);
+    assert_eq!(f.events(), ["commit 🦀", "done 2"]);
+
+    // The next field is another one.
+    field.disable();
+    field.commit();
+    f.heard_by_input_method();
+    field.enable();
+    field.set_surrounding_text("hello".into(), 5, 5);
+    field.commit();
+    assert_eq!(f.heard_by_input_method(), ["activate", "text hello", "done"]);
+    assert_eq!(write(&mut f).len(), 4);
+}
+
+#[test]
+fn a_field_is_withheld_and_given_back_while_it_is_in_use() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    field.enable();
+    field.commit();
+    f.events();
+    assert_eq!(f.heard_by_input_method(), ["activate", "done"]);
+    input_method.set_preedit_string("a".into(), 0, 1);
+    f.events();
+
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.set_surrounding_text("secret".into(), 6, 6);
+    field.commit();
+    // What it was in the middle of writing goes away.
+    assert_eq!(
+        f.events(),
+        [
+            "PreeditString { text: None, cursor_begin: 0, cursor_end: 0 }",
+            "commit ",
+            "DeleteSurroundingText { before_length: 0, after_length: 0 }",
+            "done 2",
+        ]
+    );
+    assert_eq!(f.heard_by_input_method(), ["deactivate", "done"]);
+    input_method.commit_string("b".into());
+    input_method.commit(2);
+    assert_eq!(f.events(), NOTHING);
+    assert_eq!(f.server.deactivated, 0, "the field is still enabled");
+
+    field.set_content_type(Hint::None, Purpose::Email);
+    field.commit();
+    assert_eq!(f.heard_by_input_method(), ["activate", "Email", "done"]);
+    input_method.commit_string("c".into());
+    input_method.commit(3);
+    assert_eq!(f.events(), ["commit c", "done 3"]);
+}
+
+#[test]
+fn the_next_surface_is_not_withheld() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    field.enable();
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    f.events();
+    let keyboard = f.seat.get_keyboard().unwrap();
+    let surface = f.server.surface.clone();
+    keyboard.set_focus(&mut f.server, None, SERIAL_COUNTER.next_serial());
+    keyboard.set_focus(&mut f.server, surface, SERIAL_COUNTER.next_serial());
+    f.events();
+    f.heard_by_input_method();
+    field.enable();
+    field.commit();
+    assert_eq!(f.heard_by_input_method(), ["activate", "done"]);
+    input_method.commit_string("a".into());
+    assert_eq!(f.events(), ["commit a"]);
 }

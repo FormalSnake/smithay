@@ -52,7 +52,10 @@ use wayland_protocols::wp::text_input::zv3::server::{
     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
     zwp_text_input_v3::{ContentHint, ContentPurpose, ZwpTextInputV3},
 };
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, backend::GlobalId};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, backend::GlobalId,
+    protocol::wl_surface::WlSurface,
+};
 
 use crate::{
     input::{Seat, SeatHandler},
@@ -78,6 +81,22 @@ pub trait TextInputActivation {
 
     /// Code to run after text input is deactivated
     fn deactivated(&mut self) {}
+
+    /// Whether an input method may know of the text field on `surface` and write into it.
+    ///
+    /// Asked for each commit that applies to the active field, with its content type as it is after
+    /// the commit and before anything is forwarded. After `false` an input method that was active is
+    /// deactivated, it hears nothing of the field, and what it writes reaches no field until a commit
+    /// is answered with `true` or another field is enabled. The compositor's own writing and
+    /// [`TextInputHandle::text_field`] are not affected.
+    fn input_method_may_use(
+        &mut self,
+        _surface: &WlSurface,
+        _hint: ContentHint,
+        _purpose: ContentPurpose,
+    ) -> bool {
+        true
+    }
 }
 
 /// Extends [Seat] with text input functionality

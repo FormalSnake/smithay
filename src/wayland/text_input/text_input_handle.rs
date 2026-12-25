@@ -17,6 +17,9 @@ pub(crate) struct TextInput {
     instances: Vec<Instance>,
     focus: Option<WlSurface>,
     active_text_input_id: Option<ObjectId>,
+    /// The active text input is not for input methods, see
+    /// [`TextInputActivation::input_method_may_use`].
+    withheld: bool,
     compositor_input_method: bool,
 }
 
@@ -130,6 +133,7 @@ impl TextInputHandle {
         let mut inner = self.inner.lock().unwrap();
         // Leaving clears the active text input.
         inner.active_text_input_id = None;
+        inner.withheld = false;
         // NOTE: we implement it in a symmetrical way with `enter`.
         inner.with_focused_client_all_text_inputs(|text_input, focus, _| {
             text_input.leave(focus);
@@ -233,6 +237,32 @@ impl TextInputHandle {
         inner.with_active_text_input(|ti, surface, _| {
             f(ti, surface);
         });
+    }
+
+    /// Access the active text-input instance on behalf of an input method, unless the field is
+    /// withheld from it.
+    pub(crate) fn with_text_input_of_input_method<F>(&self, mut f: F)
+    where
+        F: FnMut(&ZwpTextInputV3),
+    {
+        if !self.withheld() {
+            self.with_active_text_input(|ti, _| f(ti));
+        }
+    }
+
+    /// Whether the active field is withheld from input methods.
+    pub(crate) fn withheld(&self) -> bool {
+        self.inner.lock().unwrap().withheld
+    }
+
+    /// Take back what an input method has sent to the active field, applied or not.
+    pub(crate) fn drop_input_method_state(&self) {
+        self.with_active_text_input(|ti, _surface| {
+            ti.preedit_string(None, 0, 0);
+            ti.commit_string(None);
+            ti.delete_surrounding_text(0, 0);
+        });
+        self.done(false);
     }
 
     /// Call the callback with the serial of the active text_input or with the passed
@@ -344,17 +374,14 @@ where
                     return;
                 }
 
+                let was_active = active_text_input_id.is_some();
                 match new_state.enable {
                     Some(true) => {
                         *active_text_input_id = Some(resource.id());
-                        instance.apply(&new_state);
-                        // Drop the guard before calling to other subsystem.
-                        drop(guard);
-                        self.input_method_handle.activate_input_method(state, &focus);
-                        state.activated(new_state.content_type);
                     }
                     Some(false) => {
                         *active_text_input_id = None;
+                        inner.withheld = false;
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         self.input_method_handle.deactivate_input_method(state);
@@ -366,11 +393,37 @@ where
                             debug!("discarding text_input requests before enabling it");
                             return;
                         }
-
-                        instance.apply(&new_state);
-                        // Drop the guard before calling to other subsystems later on.
-                        drop(guard);
                     }
+                }
+                instance.apply(&new_state);
+                let (content_type, cursor_rectangle) = (instance.content_type, instance.cursor_rectangle);
+                let was_withheld = inner.withheld;
+                // Drop the guard before calling to other subsystems.
+                drop(guard);
+
+                let (hint, purpose) = content_type.unwrap_or((ContentHint::None, ContentPurpose::Normal));
+                let withheld = !state.input_method_may_use(&focus, hint, purpose);
+                self.handle.inner.lock().unwrap().withheld = withheld;
+
+                let enabled = new_state.enable == Some(true);
+                if withheld {
+                    if was_active && !was_withheld && self.input_method_handle.has_instance() {
+                        self.handle.drop_input_method_state();
+                        self.input_method_handle.deactivate_input_method(state);
+                    }
+                } else if enabled || was_withheld {
+                    self.input_method_handle.activate_input_method(state, &focus);
+                }
+                if enabled {
+                    state.activated(new_state.content_type);
+                }
+                if withheld {
+                    return;
+                }
+                if was_withheld {
+                    // The input method was told nothing of these when they were set.
+                    new_state.content_type = content_type;
+                    new_state.cursor_rectangle = cursor_rectangle;
                 }
 
                 if let Some((text, cursor, anchor)) = new_state.surrounding_text.take() {
@@ -415,6 +468,7 @@ where
             let destroyed_active = inner.active_text_input_id.as_ref() == Some(&destroyed_id);
             if destroyed_active {
                 inner.active_text_input_id = None;
+                inner.withheld = false;
             }
             let destroyed_focused = inner
                 .focus

@@ -260,7 +260,7 @@ where
         }
         match request {
             zwp_input_method_v2::Request::CommitString { text } => {
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
+                self.text_input_handle.with_text_input_of_input_method(|ti| {
                     ti.commit_string(Some(text.clone()));
                 });
             }
@@ -269,7 +269,7 @@ where
                 cursor_begin,
                 cursor_end,
             } => {
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
+                self.text_input_handle.with_text_input_of_input_method(|ti| {
                     ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
                 });
             }
@@ -277,7 +277,7 @@ where
                 before_length,
                 after_length,
             } => {
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
+                self.text_input_handle.with_text_input_of_input_method(|ti| {
                     ti.delete_surrounding_text(before_length, after_length);
                 });
             }
@@ -292,7 +292,10 @@ where
                     .map(|i| i.serial)
                     .unwrap_or(0);
 
-                self.text_input_handle.done(serial != current_serial);
+                let discard_state = serial != current_serial;
+                if !self.text_input_handle.withheld() {
+                    self.text_input_handle.done(discard_state);
+                }
             }
             zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
                 if compositor::give_role(&surface, INPUT_POPUP_SURFACE_ROLE).is_err()
@@ -384,12 +387,7 @@ where
                 // The compositor stays an input method, so the field stays entered. What the one
                 // that left sent without a `commit` has already been forwarded, and `done` would
                 // apply it.
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
-                    ti.preedit_string(None, 0, 0);
-                    ti.commit_string(None);
-                    ti.delete_surrounding_text(0, 0);
-                });
-                self.text_input_handle.done(false);
+                self.text_input_handle.drop_input_method_state();
             } else {
                 self.text_input_handle.leave();
             }
