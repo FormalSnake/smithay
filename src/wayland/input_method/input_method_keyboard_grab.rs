@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
 };
@@ -28,6 +29,38 @@ pub(crate) struct InputMethodKeyboard {
     pub grab: Option<ZwpInputMethodKeyboardGrabV2>,
     pub text_input_handle: TextInputHandle,
     pub keymap_id: Option<KeymapFileId>,
+    /// The keys that were pressed since the grab, and whether the focused client got them because the
+    /// text field was withheld from input methods. A release goes where its press went.
+    pressed: HashMap<Keycode, bool>,
+    /// The last key went past the grab, so the grab does not know the modifiers. Otherwise the client
+    /// does not.
+    passed: bool,
+}
+
+impl InputMethodKeyboard {
+    pub(super) fn set_grab(
+        &mut self,
+        grab: ZwpInputMethodKeyboardGrabV2,
+        text_input_handle: TextInputHandle,
+    ) {
+        *self = Self {
+            grab: Some(grab),
+            text_input_handle,
+            ..Default::default()
+        };
+    }
+
+    /// Whether a key goes to the focused client and not to the grab.
+    fn passes(&mut self, keycode: Keycode, key_state: KeyState) -> bool {
+        let withheld = self.text_input_handle.withheld();
+        match key_state {
+            KeyState::Pressed => {
+                self.pressed.insert(keycode, withheld);
+                withheld
+            }
+            KeyState::Released => self.pressed.remove(&keycode).unwrap_or(withheld),
+        }
+    }
 }
 
 /// Handle to an input method instance
@@ -42,7 +75,7 @@ where
 {
     fn input(
         &mut self,
-        _data: &mut D,
+        data: &mut D,
         handle: &mut KeyboardInnerHandle<'_, D>,
         keycode: Keycode,
         key_state: KeyState,
@@ -51,6 +84,17 @@ where
         time: InputTime,
     ) {
         let mut inner = self.inner.lock().unwrap();
+
+        let passes = inner.passes(keycode, key_state);
+        let turns = std::mem::replace(&mut inner.passed, passes) != passes;
+        if passes {
+            drop(inner);
+            if turns {
+                handle.send_modifiers(data, serial);
+            }
+            handle.input(data, keycode, key_state, modifiers, serial, time);
+            return;
+        }
 
         // The keyboard's keymap can change while the grab is active (e.g. when a virtual keyboard
         // with its own keymap is in use, e.g., wtype's synthetic keymap), and the keycodes must be
@@ -75,8 +119,9 @@ where
         });
 
         // The client resets its state when it receives a new keymap, so send the full modifier
-        // state before the key in that case. Otherwise, only send the modifiers if they changed.
-        let (mods_before_key, mods_after_key) = if keymap_changed {
+        // state before the key in that case, or when it has missed keys. Otherwise, only send the
+        // modifiers if they changed.
+        let (mods_before_key, mods_after_key) = if keymap_changed || turns {
             (Some(handle.modifier_state().serialized), None)
         } else {
             (None, modifiers.map(|m| m.serialized))
@@ -107,12 +152,15 @@ where
 
     fn input_repeat(
         &mut self,
-        _data: &mut D,
-        _handle: &mut KeyboardInnerHandle<'_, D>,
-        _keycode: Keycode,
-        _serial: Serial,
-        _time: InputTime,
+        data: &mut D,
+        handle: &mut KeyboardInnerHandle<'_, D>,
+        keycode: Keycode,
+        serial: Serial,
+        time: InputTime,
     ) {
+        if self.inner.lock().unwrap().pressed.get(&keycode) == Some(&true) {
+            handle.input_repeat(data, keycode, serial, time);
+        }
         // Rate 0 in `zwp_input_method_keyboard_grab_v2:repeat_info()` has no special meaning,
         // unlike new `wl_keyboard:repeat_info()`, therefore we can't support server side repeat yet
     }
@@ -152,8 +200,7 @@ impl<D: SeatHandler> fmt::Debug for InputMethodKeyboardUserData<D> {
 impl<D: SeatHandler + 'static> Dispatch2<ZwpInputMethodKeyboardGrabV2, D> for InputMethodKeyboardUserData<D> {
     fn destroyed(&self, state: &mut D, _client: ClientId, _object: &ZwpInputMethodKeyboardGrabV2) {
         let mut inner = self.handle.inner.lock().unwrap();
-        inner.grab = None;
-        inner.keymap_id = None;
+        *inner = Default::default();
         drop(inner);
         self.keyboard_handle.unset_grab(state);
     }

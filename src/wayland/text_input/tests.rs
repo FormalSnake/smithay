@@ -5,10 +5,12 @@ use std::{os::unix::net::UnixStream, sync::Arc};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
-    protocol::{wl_compositor, wl_registry, wl_seat, wl_surface},
+    protocol::{wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_surface},
 };
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
-use wayland_protocols_misc::zwp_input_method_v2::client::{zwp_input_method_manager_v2, zwp_input_method_v2};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
+};
 use wayland_server::{
     Display,
     backend::{ClientData, ClientId, DisconnectReason},
@@ -16,7 +18,11 @@ use wayland_server::{
 
 use super::*;
 use crate::{
-    input::{SeatState, keyboard::XkbConfig},
+    backend::input::{InputTime, KeyState},
+    input::{
+        SeatState,
+        keyboard::{FilterResult, XkbConfig},
+    },
     utils::{Logical, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -138,6 +144,42 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for App {
     }
 }
 
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_keyboard::Event;
+        match event {
+            Event::Key { key, state, .. } => app.0.push(format!("{key} {:?}", state.into_result().unwrap())),
+            Event::Modifiers { mods_depressed, .. } => app.0.push(format!("modifiers {mods_depressed}")),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+        event: zwp_input_method_keyboard_grab_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_input_method_keyboard_grab_v2::Event;
+        match event {
+            Event::Key { key, state, .. } => app.1.push(format!("{key} {:?}", state.into_result().unwrap())),
+            Event::Modifiers { mods_depressed, .. } => app.1.push(format!("modifiers {mods_depressed}")),
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_seat::WlSeat);
@@ -236,6 +278,26 @@ impl Fixture {
         let input_method = manager.get_input_method(&self.client_seat(), &self.queue.handle(), ());
         self.events();
         input_method
+    }
+
+    /// Keys by their evdev codes, pressed with `true`.
+    fn keys(&mut self, keys: &[(u32, bool)]) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        for (key, pressed) in keys {
+            let state = if *pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            };
+            keyboard.input::<(), _>(
+                &mut self.server,
+                (key + 8).into(),
+                state,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::now(),
+                |_, _, _| FilterResult::Forward,
+            );
+        }
     }
 
     fn client_seat(&self) -> wl_seat::WlSeat {
@@ -521,4 +583,66 @@ fn the_next_surface_is_not_withheld() {
     assert_eq!(f.heard_by_input_method(), ["activate", "done"]);
     input_method.commit_string("a".into());
     assert_eq!(f.events(), ["commit a"]);
+}
+
+#[test]
+fn a_keyboard_grab_gets_no_keys_that_are_pressed_in_a_withheld_field() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+    let (a, s, shift) = (30, 31, 42);
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    let _keyboard = f.client_seat().get_keyboard(&f.queue.handle(), ());
+    let grab = input_method.grab_keyboard(&f.queue.handle(), ());
+    field.enable();
+    field.commit();
+    f.events();
+    f.heard_by_input_method();
+    f.keys(&[(shift, true), (a, true)]);
+    assert_eq!(f.events(), NOTHING);
+    assert_eq!(
+        f.heard_by_input_method(),
+        ["42 Pressed", "modifiers 1", "30 Pressed"]
+    );
+
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    f.events();
+    f.heard_by_input_method();
+    // The client is told of the modifier that it missed.
+    f.keys(&[(s, true)]);
+    assert_eq!(f.events(), ["modifiers 1", "31 Pressed"]);
+    assert_eq!(f.heard_by_input_method(), NOTHING);
+    // A release follows its press.
+    f.keys(&[(a, false)]);
+    assert_eq!(f.events(), NOTHING);
+    assert_eq!(f.heard_by_input_method(), ["modifiers 1", "30 Released"]);
+
+    field.set_content_type(Hint::None, Purpose::Normal);
+    field.commit();
+    f.events();
+    f.heard_by_input_method();
+    f.keys(&[(s, false)]);
+    assert_eq!(f.events(), ["modifiers 1", "31 Released"]);
+    f.keys(&[(shift, false)]);
+    assert_eq!(f.events(), NOTHING);
+    let heard = f.heard_by_input_method();
+    assert_eq!(heard, ["modifiers 0", "42 Released"]);
+
+    // Taken while the field is withheld it gets nothing either.
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    grab.release();
+    f.events();
+    f.keys(&[(s, true)]);
+    let _grab = input_method.grab_keyboard(&f.queue.handle(), ());
+    f.events();
+    f.heard_by_input_method();
+    f.keys(&[(s, false), (a, true), (a, false)]);
+    assert_eq!(f.heard_by_input_method(), NOTHING);
+    assert_eq!(
+        f.events(),
+        ["modifiers 0", "31 Released", "30 Pressed", "30 Released"]
+    );
 }

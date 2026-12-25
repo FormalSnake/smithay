@@ -87,7 +87,8 @@ pub trait TextInputActivation {
     /// Asked for each commit that applies to the active field, with its content type as it is after
     /// the commit and before anything is forwarded. After `false` an input method that was active is
     /// deactivated, it hears nothing of the field, and what it writes reaches no field until a commit
-    /// is answered with `true` or another field is enabled. The compositor's own writing and
+    /// is answered with `true` or another field is enabled. Keys that are pressed in the meantime go
+    /// to the focused client, also while the input method has grabbed the keyboard. The compositor's own writing and
     /// [`TextInputHandle::text_field`] are not affected.
     fn input_method_may_use(
         &mut self,

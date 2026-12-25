@@ -1835,6 +1835,15 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         self.inner.lock().unwrap().mods_state
     }
 
+    /// Tell the focused keyboards the current modifiers, for a grab that has kept changes from them.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) fn send_modifiers(&mut self, data: &mut D, serial: Serial) {
+        let inner = self.inner.lock().unwrap();
+        if let Some((focus, _)) = inner.focus.as_ref() {
+            focus.modifiers(self.seat, data, inner.mods_state, serial);
+        }
+    }
+
     /// Send the input to the focused keyboards
     pub fn input(
         &mut self,
