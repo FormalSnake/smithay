@@ -2538,13 +2538,8 @@ where
             }
         }
         Event::ClientMessage(msg) => {
-            if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
-                trace!(
-                    event = std::str::from_utf8(&reply.name).unwrap(),
-                    message = ?msg,
-                    "got X11 client event message",
-                );
-            }
+            // By their numbers: a name is a round trip each, and any client can make one that is not UTF-8.
+            trace!(message = ?msg, "got X11 client event message");
             match msg.type_ {
                 x if x == xwm.atoms.WL_SURFACE_ID => {
                     let wid = msg.data.as_data32()[0];
@@ -2635,12 +2630,8 @@ where
                             2 => "TOGGLE",
                             _ => "Unknown",
                         },
-                        conn.get_atom_name(data[1])?
-                            .reply_unchecked()?
-                            .map(|reply| String::from_utf8(reply.name)),
-                        conn.get_atom_name(data[2])?
-                            .reply_unchecked()?
-                            .map(|reply| String::from_utf8(reply.name)),
+                        data[1],
+                        data[2],
                     );
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                         drop(_guard);
@@ -2841,13 +2832,7 @@ where
                         }
 
                         _ => {
-                            debug!(
-                                "Unhandled WM_PROTOCOLS client msg of type {:?}",
-                                String::from_utf8(
-                                    conn.get_atom_name(data[0])?.reply_unchecked()?.unwrap().name
-                                )
-                                .ok()
-                            )
+                            debug!("Unhandled WM_PROTOCOLS client msg of type {}", data[0])
                         }
                     }
                 }
@@ -2887,10 +2872,7 @@ where
                     xwm.dnd.handle_drop(msg.data)?;
                 }
                 x => {
-                    debug!(
-                        "Unhandled client msg of type {:?}",
-                        String::from_utf8(conn.get_atom_name(x)?.reply_unchecked()?.unwrap().name).ok()
-                    )
+                    debug!("Unhandled client msg of type {}", x)
                 }
             }
         }
