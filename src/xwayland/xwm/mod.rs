@@ -689,11 +689,11 @@ impl FocusReleaseHandle {
         self.pending.store(false, Ordering::Release);
     }
 
-    fn dispatch(&self) {
-        if !self.pending.swap(false, Ordering::AcqRel) {
+    fn dispatch(pending: &AtomicBool, conn: &Weak<RustConnection>) {
+        if !pending.swap(false, Ordering::AcqRel) {
             return;
         }
-        let Some(conn) = self.conn.upgrade() else { return };
+        let Some(conn) = conn.upgrade() else { return };
         if let Err(err) = conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME) {
             warn!("Unable to release X11 keyboard focus: {}", err);
         }
@@ -1046,9 +1046,11 @@ impl X11Wm {
 
         let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
         {
-            let release = focus_release.clone();
+            // The source ends with the last ping, so it must not hold one.
+            let pending = focus_release.pending.clone();
+            let conn = focus_release.conn.clone();
             handle.insert_source(focus_release_source, move |_, _, data| {
-                data.dispatch(id, |_| release.dispatch())
+                data.dispatch(id, |_| FocusReleaseHandle::dispatch(&pending, &conn))
             })?;
         }
 
