@@ -269,6 +269,13 @@ pub trait XdgActivationHandler {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     );
+
+    /// A client has requested surface activation with a token that is not known, or not any more.
+    ///
+    /// A compositor may still tell the user that the surface wants attention. The default implementation does nothing.
+    fn request_activation_unknown_token(&mut self, token: XdgActivationToken, surface: WlSurface) {
+        let _ = (token, surface);
+    }
 }
 
 /// Data associated with an activation token protocol object.
