@@ -12,7 +12,10 @@ use wayland_protocols_misc::zwp_input_method_v2::server::{
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, Resource, protocol::wl_keyboard::KeymapFormat,
 };
-use wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
+use wayland_server::{
+    backend::{ClientId, ObjectId},
+    protocol::wl_surface::WlSurface,
+};
 
 use crate::{
     input::{
@@ -74,6 +77,12 @@ impl InputMethodHandle {
     /// Whether there's an active instance of input-method.
     pub fn has_instance(&self) -> bool {
         self.inner.lock().unwrap().instance.is_some()
+    }
+
+    /// The id of the active input method instance, which tells it from another one that took its place.
+    pub fn instance_id(&self) -> Option<ObjectId> {
+        let inner = self.inner.lock().unwrap();
+        Some(inner.instance.as_ref()?.object.id())
     }
 
     /// The client of the active input method instance

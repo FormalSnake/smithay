@@ -765,3 +765,18 @@ fn only_the_keyboard_grab_in_use_ends_it() {
     f.events();
     assert!(!f.seat.get_keyboard().unwrap().is_grabbed());
 }
+
+#[test]
+fn an_input_method_that_takes_the_place_of_another_has_another_id() {
+    let mut f = Fixture::new();
+    assert_eq!(f.seat.input_method().instance_id(), None);
+    let first = f.input_method();
+    let id = f.seat.input_method().instance_id();
+    assert!(id.is_some());
+    let _refused = f.input_method();
+    assert_eq!(f.seat.input_method().instance_id(), id);
+    first.destroy();
+    let _second = f.input_method();
+    let next = f.seat.input_method().instance_id();
+    assert!(next.is_some() && next != id);
+}
