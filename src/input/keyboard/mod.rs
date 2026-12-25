@@ -1844,6 +1844,12 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         }
     }
 
+    /// A grab keeps the press of this key to itself, so a client that gets the focus is not told that it is down.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) fn keep_key(&mut self, keycode: Keycode) {
+        self.inner.lock().unwrap().forwarded_pressed_keys.remove(&keycode);
+    }
+
     /// Send the input to the focused keyboards
     pub fn input(
         &mut self,

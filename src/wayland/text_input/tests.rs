@@ -157,6 +157,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         match event {
             Event::Key { key, state, .. } => app.0.push(format!("{key} {:?}", state.into_result().unwrap())),
             Event::Modifiers { mods_depressed, .. } => app.0.push(format!("modifiers {mods_depressed}")),
+            Event::Enter { keys, .. } => {
+                let keys = keys.as_chunks().0.iter().map(|key| u32::from_ne_bytes(*key));
+                app.0.push(format!("focus {:?}", keys.collect::<Vec<_>>()));
+            }
             _ => {}
         }
     }
@@ -645,4 +649,26 @@ fn a_keyboard_grab_gets_no_keys_that_are_pressed_in_a_withheld_field() {
         f.events(),
         ["modifiers 0", "31 Released", "30 Pressed", "30 Released"]
     );
+}
+
+#[test]
+fn a_key_that_a_keyboard_grab_got_is_not_held_for_the_next_focus() {
+    let (a, s) = (30, 31);
+
+    let mut f = Fixture::new();
+    let input_method = f.input_method();
+    let _keyboard = f.client_seat().get_keyboard(&f.queue.handle(), ());
+    f.keys(&[(s, true)]);
+    let _grab = input_method.grab_keyboard(&f.queue.handle(), ());
+    f.events();
+    f.keys(&[(a, true)]);
+    let keyboard = f.seat.get_keyboard().unwrap();
+    let surface = f.server.surface.clone();
+    keyboard.set_focus(&mut f.server, None, SERIAL_COUNTER.next_serial());
+    keyboard.set_focus(&mut f.server, surface, SERIAL_COUNTER.next_serial());
+    // The one from before the grab still is.
+    assert_eq!(f.events(), ["focus [31]", "modifiers 0"]);
+    f.heard_by_input_method();
+    f.keys(&[(a, false)]);
+    assert_eq!(f.heard_by_input_method(), ["30 Released"]);
 }

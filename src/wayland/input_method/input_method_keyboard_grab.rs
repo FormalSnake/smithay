@@ -95,6 +95,7 @@ where
             handle.input(data, keycode, key_state, modifiers, serial, time);
             return;
         }
+        handle.keep_key(keycode);
 
         // The keyboard's keymap can change while the grab is active (e.g. when a virtual keyboard
         // with its own keymap is in use, e.g., wtype's synthetic keymap), and the keycodes must be
