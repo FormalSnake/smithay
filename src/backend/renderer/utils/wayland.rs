@@ -214,12 +214,13 @@ impl RendererSurfaceState {
             let buffer_damage = attrs.damage.drain(..).flat_map(|dmg| {
                 match dmg {
                     Damage::Buffer(rect) => rect,
-                    Damage::Surface(rect) => surface_to_buffer(
-                        surface_view.rect_to_local(rect).to_i32_up(),
+                    Damage::Surface(rect) => surface_damage_to_buffer(
+                        rect,
+                        &surface_view,
                         self.buffer_scale,
                         self.buffer_transform,
                         &surface_size,
-                    ),
+                    )?,
                 }
                 .intersection(Rectangle::from_size(buffer_dimensions))
             });
@@ -483,6 +484,28 @@ impl SurfaceView {
     }
 }
 
+/// Damage in surface coordinates as a part of the buffer, or none when all of it is beside the picture.
+///
+/// Clients say "everything" with sizes up to `i32::MAX`. Such a rectangle has to be cut before it is turned and scaled:
+/// afterwards its far corner is beyond what an `i32` holds.
+fn surface_damage_to_buffer(
+    rect: Rectangle<i32, Logical>,
+    view: &SurfaceView,
+    scale: i32,
+    transform: Transform,
+    surface_size: &Size<i32, Logical>,
+) -> Option<Rectangle<i32, BufferCoord>> {
+    let rect = view
+        .rect_to_local(rect)
+        .intersection(Rectangle::from_size(surface_size.to_f64()))?;
+    Some(surface_to_buffer(
+        rect.to_i32_up(),
+        scale,
+        transform,
+        surface_size,
+    ))
+}
+
 /// Access the buffer related states associated to this surface
 ///
 /// Calls [`compositor::with_states`] internally.
@@ -705,6 +728,17 @@ mod tests {
     use super::*;
     use crate::backend::renderer::utils::buffer_to_surface;
 
+    const TRANSFORMS: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
     /// The pixel of a buffer that a pixel of the surface comes from, by the words of `wl_output.transform`.
     fn pixel(transform: Transform, (x, y): (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
         let (right, bottom) = (w - 1 - x, h - 1 - y);
@@ -723,16 +757,7 @@ mod tests {
     #[test]
     fn damage_of_a_turned_buffer_is_where_the_surface_shows_it() {
         let surface = Size::<i32, Logical>::from((7, 5));
-        for transform in [
-            Transform::Normal,
-            Transform::_90,
-            Transform::_180,
-            Transform::_270,
-            Transform::Flipped,
-            Transform::Flipped90,
-            Transform::Flipped180,
-            Transform::Flipped270,
-        ] {
+        for transform in TRANSFORMS {
             for scale in [1, 2] {
                 for (x, y) in (0..7).flat_map(|x| (0..5).map(move |y| (x, y))) {
                     let rect = Rectangle::new((x, y).into(), (1, 1).into());
@@ -745,6 +770,59 @@ mod tests {
                     let back = buffer_to_surface(damage.to_f64(), scale as f64, transform, &buffer);
                     assert_eq!(back, rect.to_f64(), "{transform:?} at {x},{y} and back");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn damage_of_everything_is_all_of_the_buffer() {
+        const MAX: i32 = i32::MAX;
+        const MIN_HALF: i32 = i32::MIN / 2;
+        let surface = Size::<i32, Logical>::from((70, 50));
+        let whole = SurfaceView {
+            src: Rectangle::from_size(surface.to_f64()),
+            dst: surface,
+            offset: Default::default(),
+        };
+        // the right half at twice its width
+        let crop = SurfaceView {
+            src: Rectangle::new((35., 0.).into(), (35., 50.).into()),
+            dst: (70, 50).into(),
+            offset: Default::default(),
+        };
+        for transform in TRANSFORMS {
+            for scale in [1, 2, 3] {
+                let buffer = Rectangle::from_size(surface.to_buffer(scale, transform));
+                let damage = |view, loc: (i32, i32), size: (i32, i32)| {
+                    let rect = Rectangle::new(loc.into(), size.into());
+                    surface_damage_to_buffer(rect, view, scale, transform, &surface)
+                        .and_then(|rect| rect.intersection(buffer))
+                };
+                let what = format!("{transform:?} at {scale}");
+                for (loc, size) in [
+                    ((0, 0), (MAX, MAX)),
+                    ((0, 0), (70, 50)),
+                    ((-10, -10), (MAX, MAX)),
+                    ((MIN_HALF, MIN_HALF), (MAX, MAX)),
+                ] {
+                    assert_eq!(damage(&whole, loc, size), Some(buffer), "{what}");
+                }
+                let part = |loc: (i32, i32), size: (i32, i32)| {
+                    let rect = Rectangle::new(loc.into(), size.into());
+                    Some(surface_to_buffer(rect, scale, transform, &surface))
+                };
+                assert_eq!(
+                    damage(&whole, (60, 45), (MAX, MAX)),
+                    part((60, 45), (10, 5)),
+                    "{what}"
+                );
+                assert_eq!(
+                    damage(&crop, (0, 0), (MAX, MAX)),
+                    part((35, 0), (35, 50)),
+                    "{what}"
+                );
+                assert_eq!(damage(&crop, (20, 5), (10, 5)), part((45, 5), (5, 5)), "{what}");
+                assert_eq!(damage(&whole, (70, 0), (MAX, MAX)), None, "{what}");
             }
         }
     }
