@@ -208,8 +208,12 @@ impl<D: SeatHandler> fmt::Debug for InputMethodKeyboardUserData<D> {
 }
 
 impl<D: SeatHandler + 'static> Dispatch2<ZwpInputMethodKeyboardGrabV2, D> for InputMethodKeyboardUserData<D> {
-    fn destroyed(&self, state: &mut D, _client: ClientId, _object: &ZwpInputMethodKeyboardGrabV2) {
+    fn destroyed(&self, state: &mut D, _client: ClientId, object: &ZwpInputMethodKeyboardGrabV2) {
         let mut inner = self.handle.inner.lock().unwrap();
+        // One of a refused input method, or one that a later grab took the place of.
+        if inner.grab.as_ref() != Some(object) {
+            return;
+        }
         *inner = Default::default();
         drop(inner);
         self.keyboard_handle.unset_grab(state);

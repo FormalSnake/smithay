@@ -737,3 +737,31 @@ fn a_keyboard_grab_hears_of_modifiers_that_changed_without_it() {
         ["modifiers 1", "30 Pressed", "30 Released"]
     );
 }
+
+#[test]
+fn only_the_keyboard_grab_in_use_ends_it() {
+    let (a, s) = (30, 31);
+
+    let mut f = Fixture::new();
+    let input_method = f.input_method();
+    let first = input_method.grab_keyboard(&f.queue.handle(), ());
+    let refused = f.input_method();
+    let of_refused = refused.grab_keyboard(&f.queue.handle(), ());
+    f.events();
+    of_refused.release();
+    refused.destroy();
+    f.events();
+    f.heard_by_input_method();
+    f.keys(&[(a, true), (a, false)]);
+    assert_eq!(f.heard_by_input_method(), ["30 Pressed", "30 Released"]);
+
+    let second = input_method.grab_keyboard(&f.queue.handle(), ());
+    first.release();
+    f.events();
+    f.heard_by_input_method();
+    f.keys(&[(s, true), (s, false)]);
+    assert_eq!(f.heard_by_input_method(), ["31 Pressed", "31 Released"]);
+    second.release();
+    f.events();
+    assert!(!f.seat.get_keyboard().unwrap().is_grabbed());
+}
