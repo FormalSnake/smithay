@@ -367,6 +367,20 @@ pub trait XwmHandler {
     /// [`X11Wm`] getter for a given ID.
     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
 
+    /// Does what [`X11Wm`] does when one of its event sources is ready.
+    ///
+    /// Every such piece of work goes through here, calls to the other methods of this trait
+    /// included. A compositor can put something around it: a limit to how long an X server that
+    /// does not answer may keep the event loop waiting, or a place where a panic ends. Leaving
+    /// `work` out is fine once the window manager is gone.
+    fn dispatch(&mut self, xwm: XwmId, work: impl FnOnce(&mut Self))
+    where
+        Self: Sized,
+    {
+        let _ = xwm;
+        work(self)
+    }
+
     /// A new X11 window was created.
     ///
     /// New windows are not mapped yet, but various information is already accessible.
@@ -1033,7 +1047,9 @@ impl X11Wm {
         let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
         {
             let release = focus_release.clone();
-            handle.insert_source(focus_release_source, move |_, _, _| release.dispatch())?;
+            handle.insert_source(focus_release_source, move |_, _, data| {
+                data.dispatch(id, |_| release.dispatch())
+            })?;
         }
 
         drop(_guard);
@@ -1064,17 +1080,19 @@ impl X11Wm {
 
         let event_handle = handle.downgrade();
         let dh = dh.clone();
-        handle.insert_source(source, move |event, _, data| match event {
-            calloop::channel::Event::Msg(event) => {
-                if let Some(event_handle) = event_handle.upgrade() {
-                    if let Err(err) = handle_event(&event_handle, &dh, data, id, event) {
-                        warn!(id = id.0, err = ?err, "Failed to handle X11 event");
+        handle.insert_source(source, move |event, _, data| {
+            data.dispatch(id, |data| match event {
+                calloop::channel::Event::Msg(event) => {
+                    if let Some(event_handle) = event_handle.upgrade() {
+                        if let Err(err) = handle_event(&event_handle, &dh, data, id, event) {
+                            warn!(id = id.0, err = ?err, "Failed to handle X11 event");
+                        }
                     }
                 }
-            }
-            calloop::channel::Event::Closed => {
-                data.disconnected(id);
-            }
+                calloop::channel::Event::Closed => {
+                    data.disconnected(id);
+                }
+            })
         })?;
         Ok(wm)
     }
@@ -2078,36 +2096,51 @@ where
                             .insert_source(
                                 Generic::new(fd, Interest::WRITE, Mode::Level),
                                 move |_, fd, data| {
-                                    if !xwm_id.is_alive() {
-                                        return Ok(PostAction::Remove);
-                                    }
-                                    let xwm = data.xwm_state(xwm_id);
-                                    let conn = &xwm.conn;
-                                    let atoms = &xwm.atoms;
-                                    let selection = match atom {
-                                        x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
-                                        x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
-                                        x if x == xwm.atoms.XdndSelection => &mut xwm.dnd.selection,
-                                        _ => unreachable!(),
-                                    };
-                                    if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
-                                        match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
-                                            Ok(IncomingAction::WaitForWritable) => {
-                                                return Ok(PostAction::Continue);
+                                    let mut next = Ok(PostAction::Remove);
+                                    data.dispatch(xwm_id, |data| {
+                                        next = (|| {
+                                            if !xwm_id.is_alive() {
+                                                return Ok(PostAction::Remove);
                                             }
-                                            Ok(IncomingAction::WaitForProperty) if !transfer.incr_done => {
-                                                return Ok(PostAction::Disable);
+                                            let xwm = data.xwm_state(xwm_id);
+                                            let conn = &xwm.conn;
+                                            let atoms = &xwm.atoms;
+                                            let selection = match atom {
+                                                x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
+                                                x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
+                                                x if x == xwm.atoms.XdndSelection => &mut xwm.dnd.selection,
+                                                _ => unreachable!(),
+                                            };
+                                            if let Some(transfer) =
+                                                selection.incoming.get_mut(&incoming_window)
+                                            {
+                                                match write_selection_callback(
+                                                    fd.as_fd(),
+                                                    conn,
+                                                    atoms,
+                                                    transfer,
+                                                ) {
+                                                    Ok(IncomingAction::WaitForWritable) => {
+                                                        return Ok(PostAction::Continue);
+                                                    }
+                                                    Ok(IncomingAction::WaitForProperty)
+                                                        if !transfer.incr_done =>
+                                                    {
+                                                        return Ok(PostAction::Disable);
+                                                    }
+                                                    Ok(_) | Err(_) => {
+                                                        selection
+                                                            .incoming
+                                                            .remove(&incoming_window)
+                                                            .unwrap()
+                                                            .destroy(&loop_handle_clone);
+                                                    }
+                                                };
                                             }
-                                            Ok(_) | Err(_) => {
-                                                selection
-                                                    .incoming
-                                                    .remove(&incoming_window)
-                                                    .unwrap()
-                                                    .destroy(&loop_handle_clone);
-                                            }
-                                        };
-                                    }
-                                    Ok(PostAction::Remove)
+                                            Ok(PostAction::Remove)
+                                        })()
+                                    });
+                                    next
                                 },
                             )
                             .map_err(|err| err.error)?;
@@ -2285,40 +2318,50 @@ where
                         let token = loop_handle.insert_source(
                             Generic::new(recv_fd, Interest::READ, Mode::Level),
                             move |_, fd, data| {
-                                if !xwm_id.is_alive() {
-                                    return Ok(PostAction::Remove);
-                                }
-                                let xwm = data.xwm_state(xwm_id);
-                                let selection = match atom {
-                                    x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
-                                    x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
-                                    x if x == xwm.atoms.XdndSelection => &mut xwm.dnd.selection,
-                                    _ => unreachable!(),
-                                };
+                                let mut next = Ok(PostAction::Remove);
+                                data.dispatch(xwm_id, |data| {
+                                    next = (|| {
+                                        if !xwm_id.is_alive() {
+                                            return Ok(PostAction::Remove);
+                                        }
+                                        let xwm = data.xwm_state(xwm_id);
+                                        let selection = match atom {
+                                            x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
+                                            x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
+                                            x if x == xwm.atoms.XdndSelection => &mut xwm.dnd.selection,
+                                            _ => unreachable!(),
+                                        };
 
-                                if let Some(transfer) = selection.outgoing.get_mut(&requestor) {
-                                    match read_selection_callback(&xwm.conn, &xwm.atoms, fd.as_fd(), transfer)
-                                    {
-                                        Ok(OutgoingAction::WaitForReadable) => {
-                                            return Ok(PostAction::Continue);
-                                        } // transfer ongoing
-                                        Ok(OutgoingAction::Done) => {
-                                            let _ = transfer.token.take();
-                                            selection.outgoing.remove(&requestor);
+                                        if let Some(transfer) = selection.outgoing.get_mut(&requestor) {
+                                            match read_selection_callback(
+                                                &xwm.conn,
+                                                &xwm.atoms,
+                                                fd.as_fd(),
+                                                transfer,
+                                            ) {
+                                                Ok(OutgoingAction::WaitForReadable) => {
+                                                    return Ok(PostAction::Continue);
+                                                } // transfer ongoing
+                                                Ok(OutgoingAction::Done) => {
+                                                    let _ = transfer.token.take();
+                                                    selection.outgoing.remove(&requestor);
+                                                }
+                                                Err(err) => {
+                                                    warn!(?err, "Transfer aborted");
+                                                    let _ = transfer.token.take();
+                                                    selection.outgoing.remove(&requestor);
+                                                }
+                                                Ok(OutgoingAction::DoneReading) => {
+                                                    let _ = transfer.token.take();
+                                                    // Cleanup will happen on property delete for incremental transfers
+                                                }
+                                            };
                                         }
-                                        Err(err) => {
-                                            warn!(?err, "Transfer aborted");
-                                            let _ = transfer.token.take();
-                                            selection.outgoing.remove(&requestor);
-                                        }
-                                        Ok(OutgoingAction::DoneReading) => {
-                                            let _ = transfer.token.take();
-                                            // Cleanup will happen on property delete for incremental transfers
-                                        }
-                                    };
-                                }
 
-                                Ok(PostAction::Remove)
+                                        Ok(PostAction::Remove)
+                                    })()
+                                });
+                                next
                             },
                         );
 
