@@ -42,6 +42,7 @@ struct Server {
     seat_state: SeatState<Self>,
     surface: Option<WlSurface>,
     deactivated: usize,
+    private: bool,
 }
 
 impl CompositorHandler for Server {
@@ -72,6 +73,9 @@ impl InputMethodHandler for Server {
     fn popup_repositioned(&mut self, _: PopupSurface) {}
     fn parent_geometry(&self, _: &WlSurface) -> Rectangle<i32, Logical> {
         Rectangle::default()
+    }
+    fn keyboard_is_private(&self) -> bool {
+        self.private
     }
 }
 
@@ -211,6 +215,7 @@ impl Fixture {
             seat_state: SeatState::new(),
             surface: None,
             deactivated: 0,
+            private: false,
         };
         let mut seat = server.seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(XkbConfig::default(), 600, 25).unwrap();
@@ -645,10 +650,7 @@ fn a_keyboard_grab_gets_no_keys_that_are_pressed_in_a_withheld_field() {
     f.heard_by_input_method();
     f.keys(&[(s, false), (a, true), (a, false)]);
     assert_eq!(f.heard_by_input_method(), NOTHING);
-    assert_eq!(
-        f.events(),
-        ["modifiers 0", "31 Released", "30 Pressed", "30 Released"]
-    );
+    assert_eq!(f.events(), ["31 Released", "30 Pressed", "30 Released"]);
 }
 
 #[test]
@@ -671,4 +673,67 @@ fn a_key_that_a_keyboard_grab_got_is_not_held_for_the_next_focus() {
     f.heard_by_input_method();
     f.keys(&[(a, false)]);
     assert_eq!(f.heard_by_input_method(), ["30 Released"]);
+}
+
+#[test]
+fn a_keyboard_grab_taken_in_private_is_not_told_what_is_held() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+    let (a, shift) = (30, 42u32);
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    f.keys(&[(shift, true)]);
+    let grabs = |f: &mut Fixture| {
+        f.events();
+        f.heard_by_input_method();
+        let grab = input_method.grab_keyboard(&f.queue.handle(), ());
+        f.events();
+        let heard = f.heard_by_input_method();
+        (grab, heard)
+    };
+    let (grab, heard) = grabs(&mut f);
+    assert_eq!(heard, ["modifiers 1"]);
+    grab.release();
+
+    f.server.private = true;
+    let (grab, heard) = grabs(&mut f);
+    assert_eq!(heard, ["modifiers 0"]);
+    f.server.private = false;
+    f.keys(&[(a, true), (a, false)]);
+    assert_eq!(
+        f.heard_by_input_method(),
+        ["modifiers 1", "30 Pressed", "30 Released"]
+    );
+    grab.release();
+
+    field.enable();
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    assert_eq!(grabs(&mut f).1, ["modifiers 0"]);
+}
+
+#[test]
+fn a_keyboard_grab_hears_of_modifiers_that_changed_without_it() {
+    let (a, shift) = (30, 42u32);
+
+    let mut f = Fixture::new();
+    let input_method = f.input_method();
+    let _grab = input_method.grab_keyboard(&f.queue.handle(), ());
+    f.events();
+    f.heard_by_input_method();
+    let keyboard = f.seat.get_keyboard().unwrap();
+    keyboard.input(
+        &mut f.server,
+        (shift + 8).into(),
+        KeyState::Pressed,
+        SERIAL_COUNTER.next_serial(),
+        InputTime::now(),
+        |_, _, _| FilterResult::Intercept(()),
+    );
+    f.keys(&[(a, true), (a, false)]);
+    assert_eq!(
+        f.heard_by_input_method(),
+        ["modifiers 1", "30 Pressed", "30 Released"]
+    );
 }

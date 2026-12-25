@@ -29,6 +29,8 @@ pub(crate) struct InputMethodKeyboard {
     pub grab: Option<ZwpInputMethodKeyboardGrabV2>,
     pub text_input_handle: TextInputHandle,
     pub keymap_id: Option<KeymapFileId>,
+    /// The modifiers that the grab knows of.
+    pub told: SerializedMods,
     /// The keys that were pressed since the grab, and whether the focused client got them because the
     /// text field was withheld from input methods. A release goes where its press went.
     pressed: HashMap<Keycode, bool>,
@@ -42,10 +44,12 @@ impl InputMethodKeyboard {
         &mut self,
         grab: ZwpInputMethodKeyboardGrabV2,
         text_input_handle: TextInputHandle,
+        private: bool,
     ) {
         *self = Self {
             grab: Some(grab),
             text_input_handle,
+            passed: private,
             ..Default::default()
         };
     }
@@ -122,11 +126,16 @@ where
         // The client resets its state when it receives a new keymap, so send the full modifier
         // state before the key in that case, or when it has missed keys. Otherwise, only send the
         // modifiers if they changed.
-        let (mods_before_key, mods_after_key) = if keymap_changed || turns {
-            (Some(handle.modifier_state().serialized), None)
+        let held = handle.modifier_state().serialized;
+        let stale = modifiers.is_none() && inner.told != held;
+        let (mods_before_key, mods_after_key) = if keymap_changed || turns || stale {
+            (Some(held), None)
         } else {
             (None, modifiers.map(|m| m.serialized))
         };
+        if let Some(told) = mods_before_key.or(mods_after_key) {
+            inner.told = told;
+        }
 
         let keyboard = inner.grab.as_ref().unwrap();
         let send_modifiers = |serial, serialized: SerializedMods| {

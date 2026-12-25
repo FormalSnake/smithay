@@ -104,6 +104,18 @@ pub trait InputMethodHandler {
 
     /// Sets the parent location so the popup surface can be placed correctly
     fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical>;
+
+    /// Whether what is typed now is not for the input method, for another reason than a text field
+    /// that is withheld from it: on a lock screen, for one.
+    ///
+    /// A keyboard grab that is taken in the meantime is told of no modifiers. It hears of them
+    /// before the first key that it gets.
+    ///
+    /// This does not keep keys from a grab. A compositor that says `true` has to send them with
+    /// [`KeyboardHandle::input_forward_bypassing_grab`](crate::input::keyboard::KeyboardHandle::input_forward_bypassing_grab).
+    fn keyboard_is_private(&self) -> bool {
+        false
+    }
 }
 
 /// Extends [Seat] with input method functionality

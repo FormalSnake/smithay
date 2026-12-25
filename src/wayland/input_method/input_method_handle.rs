@@ -15,7 +15,10 @@ use wayland_server::{
 use wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
 
 use crate::{
-    input::{SeatHandler, keyboard::KeyboardHandle},
+    input::{
+        SeatHandler,
+        keyboard::{KeyboardHandle, SerializedMods},
+    },
     utils::{Logical, Rectangle, SERIAL_COUNTER, alive_tracker::AliveTracker},
     wayland::{Dispatch2, compositor, seat::WaylandFocus, text_input::TextInputHandle},
 };
@@ -332,6 +335,7 @@ where
                 }
             }
             zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
+                let private = state.keyboard_is_private() || self.text_input_handle.withheld();
                 let input_method = self.handle.inner.lock().unwrap();
                 self.keyboard_handle.set_grab(
                     state,
@@ -346,7 +350,7 @@ where
                     },
                 );
                 let mut keyboard = input_method.keyboard_grab.inner.lock().unwrap();
-                keyboard.set_grab(instance.clone(), self.text_input_handle.clone());
+                keyboard.set_grab(instance.clone(), self.text_input_handle.clone(), private);
                 let guard = self.keyboard_handle.arc.internal.lock().unwrap();
                 instance.repeat_info(guard.repeat_rate, guard.repeat_delay);
                 let keymap_file = self.keyboard_handle.arc.keymap.lock().unwrap();
@@ -361,7 +365,14 @@ where
 
                     // Modifiers can be latched when taking the grab, thus we must send them to keep
                     // them in sync.
-                    let mods = guard.mods_state.serialized;
+                    let mods = match guard.mods_state.serialized {
+                        held if private => SerializedMods {
+                            layout_effective: held.layout_effective,
+                            ..Default::default()
+                        },
+                        held => held,
+                    };
+                    keyboard.told = mods;
                     instance.modifiers(
                         SERIAL_COUNTER.next_serial().into(),
                         mods.depressed,
