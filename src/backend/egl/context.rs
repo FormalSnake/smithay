@@ -18,7 +18,7 @@ use crate::{
     utils::user_data::UserDataMap,
 };
 
-use tracing::{info, info_span, instrument, trace};
+use tracing::{info, info_span, instrument, trace, warn};
 
 /// EGL context for rendering
 #[derive(Debug)]
@@ -96,6 +96,47 @@ impl From<ContextPriority> for ffi::egl::types::EGLenum {
 // upheld. This means a context which is made current must be unbound (using `unbind`) in order to send this
 // context to another thread.
 unsafe impl Send for EGLContext {}
+
+/// What is current in this thread, which it is again when this is dropped.
+pub(crate) struct Displaced {
+    display: ffi::egl::types::EGLDisplay,
+    draw: ffi::egl::types::EGLSurface,
+    read: ffi::egl::types::EGLSurface,
+    context: ffi::egl::types::EGLContext,
+}
+
+impl Displaced {
+    /// Without a current context, there is none again, for a surface that stays bound is lost to other threads.
+    pub(crate) fn before(new: &EGLContext) -> Self {
+        let context = unsafe { ffi::egl::GetCurrentContext() };
+        if context == ffi::egl::NO_CONTEXT {
+            return Self {
+                display: **new.display.get_display_handle(),
+                draw: ffi::egl::NO_SURFACE,
+                read: ffi::egl::NO_SURFACE,
+                context,
+            };
+        }
+        unsafe {
+            Self {
+                display: ffi::egl::GetCurrentDisplay(),
+                draw: ffi::egl::GetCurrentSurface(ffi::egl::DRAW as _),
+                read: ffi::egl::GetCurrentSurface(ffi::egl::READ as _),
+                context,
+            }
+        }
+    }
+}
+
+impl Drop for Displaced {
+    fn drop(&mut self) {
+        if let Err(err) = wrap_egl_call_bool(|| unsafe {
+            ffi::egl::MakeCurrent(self.display, self.draw, self.read, self.context)
+        }) {
+            warn!(?err, "Failed to give a thread its context back");
+        }
+    }
+}
 
 impl EGLContext {
     /// Creates a new `EGLContext` from raw handles.

@@ -88,6 +88,9 @@ pub enum GlesError {
     /// Blocking for a synchronization primitive failed
     #[error("Blocking for a synchronization primitive got interrupted")]
     SyncInterrupted,
+    /// A texture could not be written, because a frame of another renderer that is not finished reads it
+    #[error("An unfinished frame of another renderer reads the texture")]
+    TextureInUse,
 }
 
 impl From<GlesError> for SwapBuffersError {
@@ -117,7 +120,8 @@ impl From<GlesError> for SwapBuffersError {
             | x @ GlesError::UniformTypeMismatch { .. }
             | x @ GlesError::UnknownUniform(_)
             | x @ GlesError::EGLBufferAccessError(_)
-            | x @ GlesError::SyncInterrupted => SwapBuffersError::TemporaryFailure(Box::new(x)),
+            | x @ GlesError::SyncInterrupted
+            | x @ GlesError::TextureInUse => SwapBuffersError::TemporaryFailure(Box::new(x)),
         }
     }
     #[cfg(not(feature = "wayland_frontend"))]
@@ -143,7 +147,8 @@ impl From<GlesError> for SwapBuffersError {
             | x @ GlesError::UniformTypeMismatch { .. }
             | x @ GlesError::UnknownUniform(_)
             | x @ GlesError::BindBufferEGLError(_)
-            | x @ GlesError::SyncInterrupted => SwapBuffersError::TemporaryFailure(Box::new(x)),
+            | x @ GlesError::SyncInterrupted
+            | x @ GlesError::TextureInUse => SwapBuffersError::TemporaryFailure(Box::new(x)),
         }
     }
 }

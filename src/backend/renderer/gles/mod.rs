@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
         mpsc::{self, Sender},
     },
 };
@@ -55,6 +55,7 @@ use crate::{
         },
         egl::{
             EGLContext, EGLDevice, EGLSurface, MakeCurrentError,
+            context::Displaced,
             fence::EGLFence,
             ffi::egl::{self as ffi_egl, types::EGLImage},
         },
@@ -394,6 +395,9 @@ impl Drop for TextureFbo {
     }
 }
 
+/// How many renderers there were.
+static RENDERERS: AtomicUsize = AtomicUsize::new(0);
+
 /// A renderer utilizing OpenGL ES
 pub struct GlesRenderer {
     // state
@@ -420,7 +424,10 @@ pub struct GlesRenderer {
     // caches
     buffers: Vec<GlesBuffer>,
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
+    /// What frames have read that could not be finished. The fence of the next one is for these too.
+    unfenced: Vec<GlesTexture>,
     vbos: [ffi::types::GLuint; 2],
+    number: usize,
     unused_fbo_sender: Arc<Sender<ffi::types::GLuint>>,
     unused_fbos: mpsc::Receiver<ffi::types::GLuint>,
     vertices: Vec<f32>,
@@ -453,6 +460,8 @@ pub struct GlesFrame<'frame, 'buffer> {
     size: Size<i32, Physical>,
     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
     finished: AtomicBool,
+    /// The textures it was drawn from so far.
+    read: Vec<GlesTexture>,
 
     span: EnteredSpan,
 
@@ -759,6 +768,7 @@ impl GlesRenderer {
             tex_program,
             solid_program,
             vbos,
+            number: RENDERERS.fetch_add(1, Ordering::Relaxed),
             unused_fbo_sender: Arc::new(unused_fbo_sender),
             unused_fbos,
             min_filter: TextureFilter::Linear,
@@ -766,6 +776,7 @@ impl GlesRenderer {
 
             buffers: Vec::new(),
             dmabuf_cache: std::collections::HashMap::new(),
+            unfenced: Vec::new(),
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
@@ -782,18 +793,19 @@ impl GlesRenderer {
     }
 
     fn bind_texture<'a>(&mut self, texture: &'a GlesTexture) -> Result<GlesTarget<'a>, GlesError> {
+        // Before the context is switched: when a frame of this thread is in the way, that one still needs its own.
+        let mut sync_lock = texture.0.sync_for_write(self.id())?;
         unsafe {
             self.egl.make_current()?;
         }
 
         let bind = || {
-            let mut sync_lock = texture.0.sync.write().unwrap();
             let mut kept_fbo = texture.0.fbo.lock().unwrap();
             if let Some(kept) = kept_fbo
                 .as_ref()
                 .filter(|kept| Arc::ptr_eq(&kept.renderer, &self.unused_fbo_sender))
             {
-                sync_lock.wait_for_all(&self.gl);
+                sync_lock.wait_for_all(&texture.0.readers, &self.gl);
                 return Ok(GlesTarget(GlesTargetInternal::Texture {
                     texture: texture.clone(),
                     sync_lock,
@@ -803,7 +815,7 @@ impl GlesRenderer {
             }
             let mut fbo = 0;
             unsafe {
-                sync_lock.wait_for_all(&self.gl);
+                sync_lock.wait_for_all(&texture.0.readers, &self.gl);
                 self.gl.GenFramebuffers(1, &mut fbo as *mut _);
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
 
@@ -872,6 +884,11 @@ impl GlesRenderer {
         self.cleanup()?;
         self.egl.unbind()?;
         Ok(())
+    }
+
+    /// Tells this renderer from the others that share its textures, also from those that are gone.
+    fn id(&self) -> usize {
+        self.number
     }
 
     fn gles_cleanup(&self) -> &GlesCleanup {
@@ -1016,38 +1033,43 @@ impl GlesRenderer {
 
                 let mut upload_full = false;
 
+                let texture = texture.filter(|texture| {
+                    texture.0.size == (width, height).into()
+                        && texture.0.format == Some(internal_format)
+                        && texture.0.has_alpha == has_alpha
+                });
+                // As in `bind_texture`. Nothing can read a new one yet.
+                if let Some(texture) = &texture {
+                    drop(texture.0.sync_for_write(self.id())?);
+                }
+
                 unsafe {
                     self.egl.make_current()?;
                 }
 
-                let texture = texture
-                    .filter(|texture| {
-                        texture.0.size == (width, height).into()
-                            && texture.0.format == Some(internal_format)
-                            && texture.0.has_alpha == has_alpha
-                    })
-                    .unwrap_or_else(|| {
-                        let mut tex = 0;
-                        unsafe { self.gl.GenTextures(1, &mut tex) };
-                        // new texture, upload in full
-                        upload_full = true;
-                        GlesTexture(Arc::new(GlesTextureInternal {
-                            texture: tex,
-                            sync: RwLock::default(),
-                            format: Some(internal_format),
-                            has_alpha,
-                            is_external: false,
-                            y_inverted: false,
-                            size: (width, height).into(),
-                            egl_images: None,
-                            destruction_callback_sender: self.gles_cleanup().sender.clone(),
-                            fbo: Mutex::new(None),
-                        }))
-                    });
+                let texture = texture.unwrap_or_else(|| {
+                    let mut tex = 0;
+                    unsafe { self.gl.GenTextures(1, &mut tex) };
+                    // new texture, upload in full
+                    upload_full = true;
+                    GlesTexture(Arc::new(GlesTextureInternal {
+                        texture: tex,
+                        sync: RwLock::default(),
+                        readers: Readers::default(),
+                        format: Some(internal_format),
+                        has_alpha,
+                        is_external: false,
+                        y_inverted: false,
+                        size: (width, height).into(),
+                        egl_images: None,
+                        destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                        fbo: Mutex::new(None),
+                    }))
+                });
 
-                let mut sync_lock = texture.0.sync.write().unwrap();
+                let mut sync_lock = texture.0.sync_for_write(self.id())?;
                 unsafe {
-                    sync_lock.wait_for_all(&self.gl);
+                    sync_lock.wait_for_all(&texture.0.readers, &self.gl);
                     self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
                     self.gl
                         .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -1200,6 +1222,7 @@ impl ImportMem for GlesRenderer {
             GlesTextureInternal {
                 texture: tex,
                 sync,
+                readers: Readers::default(),
                 format: Some(internal),
                 has_alpha,
                 is_external: false,
@@ -1238,10 +1261,10 @@ impl ImportMem for GlesRenderer {
             return Err(GlesError::UnexpectedSize);
         }
 
-        let mut sync_lock = texture.0.sync.write().unwrap();
+        let mut sync_lock = texture.0.sync_for_write(self.id())?;
         unsafe {
             self.egl.make_current()?;
-            sync_lock.wait_for_all(&self.gl);
+            sync_lock.wait_for_all(&texture.0.readers, &self.gl);
             self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
             self.gl
                 .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -1342,6 +1365,7 @@ impl ImportEgl for GlesRenderer {
         let texture = GlesTexture(Arc::new(GlesTextureInternal {
             texture: tex,
             sync: RwLock::default(),
+            readers: Readers::default(),
             format: match egl.format {
                 EGLFormat::RGB | EGLFormat::RGBA => Some(ffi::RGBA8),
                 EGLFormat::External => None,
@@ -1397,6 +1421,7 @@ impl ImportDma for GlesRenderer {
             let texture = GlesTexture(Arc::new(GlesTextureInternal {
                 texture: tex,
                 sync: RwLock::default(),
+                readers: Readers::default(),
                 format: Some(format),
                 has_alpha,
                 is_external,
@@ -1646,19 +1671,27 @@ impl Bind<EGLSurface> for GlesRenderer {
 
 impl Bind<Dmabuf> for GlesRenderer {
     fn bind<'a>(&mut self, dmabuf: &'a mut Dmabuf) -> Result<GlesTarget<'a>, GlesError> {
+        // As in `bind_texture`: the frame of this thread that is in the way still needs its context.
+        if let Some(texture) = self.dmabuf_cache.get(&dmabuf.weak()) {
+            drop(texture.0.sync_for_write(self.id())?);
+        }
+
         let mut bind = |dmabuf: &'a mut Dmabuf| {
             let texture = self.import_dmabuf(dmabuf, None)?;
             if texture.0.is_external {
                 return Err(GlesError::FramebufferBindingError);
             }
 
-            if let Ok(target) = self
+            match self
                 .bind_texture(&texture)
                 // SAFETY: The lifetime of the target only depends on the dmabuf,
                 // as the GlesTexture is cloned internally.
                 .map(|tex| unsafe { std::mem::transmute::<GlesTarget<'_>, GlesTarget<'a>>(tex) })
             {
-                return Ok(target);
+                Ok(target) => return Ok(target),
+                // A renderbuffer has the same memory and would not wait for whoever reads it.
+                Err(err @ GlesError::TextureInUse) => return Err(err),
+                Err(_) => {}
             }
 
             let buf = self
@@ -2016,6 +2049,9 @@ impl Drop for GlesRenderer {
         let _guard = self.span.enter();
         unsafe {
             if self.egl.make_current().is_ok() {
+                if !self.unfenced.is_empty() {
+                    self.gl.Finish();
+                }
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
                 self.gl.DeleteProgram(self.solid_program.program);
                 self.gl.DeleteBuffers(self.vbos.len() as i32, self.vbos.as_ptr());
@@ -2033,6 +2069,8 @@ impl Drop for GlesRenderer {
             } else {
                 self.profiler.cleanup(None);
             }
+            // No other frame of this renderer will be finished.
+            ReadSync::none(&self.unfenced, self.id());
 
             if let Some(gl_debug_ptr) = self.gl_debug_span.take() {
                 let _ = Box::from_raw(gl_debug_ptr);
@@ -2407,6 +2445,7 @@ impl Renderer for GlesRenderer {
             size: output_size,
             tex_program_override: None,
             finished: AtomicBool::new(false),
+            read: Vec::new(),
 
             span,
 
@@ -2641,6 +2680,24 @@ impl GlesFrame<'_, '_> {
             return Ok(SyncPoint::signaled());
         }
 
+        let mut read = std::mem::take(&mut self.read);
+        read.append(&mut self.renderer.unfenced);
+        // Another renderer may have begun a frame on this thread since. The fences are for what this one did.
+        let _displaced = (!self.renderer.egl.is_current()).then(|| Displaced::before(&self.renderer.egl));
+        if !self.renderer.egl.is_current()
+            && let Err(err) = self.target.0.make_current(&self.renderer.gl, &self.renderer.egl)
+        {
+            // A fence needs no surface, but has to reach the GPU before others wait for it.
+            if unsafe { self.renderer.egl.make_current() }.is_ok() {
+                let sender = self.renderer.gles_cleanup().sender.clone();
+                ReadSync::for_frame(&read, self.renderer.id(), sender, &self.renderer.gl);
+                unsafe { self.renderer.gl.Flush() };
+            } else {
+                self.renderer.unfenced = read;
+            }
+            return Err(err.into());
+        }
+
         let finish_gpu_span = self
             .renderer
             .profiler
@@ -2649,6 +2706,9 @@ impl GlesFrame<'_, '_> {
             self.renderer.gl.Disable(ffi::SCISSOR_TEST);
             self.renderer.gl.Disable(ffi::BLEND);
         }
+
+        let sender = self.renderer.gles_cleanup().sender.clone();
+        ReadSync::for_frame(&read, self.renderer.id(), sender, &self.renderer.gl);
 
         if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0
             && self.renderer.capabilities.contains(&Capability::Fencing)
@@ -3182,7 +3242,10 @@ impl GlesFrame<'_, '_> {
             drop(scope);
 
             if self.renderer.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_read(gl);
+                if !self.read.iter().any(|read| Arc::ptr_eq(&read.0, &tex.0)) {
+                    tex.0.readers.begin(self.renderer.id());
+                    self.read.push(tex.clone());
+                }
             } else if self.renderer.egl.is_shared() {
                 gl.Finish();
             };
@@ -3801,6 +3864,213 @@ pub(crate) mod context_activation_tests {
                 "by texture: {by_texture}"
             );
         }
+    }
+
+    fn a_texture(renderer: &mut GlesRenderer) -> GlesTexture {
+        renderer
+            .import_memory(&[9u8; 16], Fourcc::Abgr8888, Size::from((2, 2)), false)
+            .unwrap()
+    }
+
+    fn draw(frame: &mut GlesFrame<'_, '_>, texture: &GlesTexture) {
+        let all = Rectangle::from_size((2, 2).into());
+        let source = Rectangle::from_size((2., 2.).into());
+        frame
+            .render_texture_from_to(
+                texture,
+                source,
+                all,
+                &[all],
+                &[],
+                Transform::Normal,
+                1.,
+                None,
+                &[],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_textures_of_a_frame_have_one_fence() {
+        let mut renderer = test_renderer();
+        assert!(renderer.capabilities().contains(&Capability::Fencing));
+        let (first, second) = (a_texture(&mut renderer), a_texture(&mut renderer));
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+        let mut target = renderer.bind(&mut target).unwrap();
+        for again in [false, true] {
+            let mut frame = renderer
+                .render(&mut target, (2, 2).into(), Transform::Normal)
+                .unwrap();
+            for texture in [&first, &second, &first] {
+                draw(&mut frame, texture);
+                assert_eq!(
+                    texture.fences().len(),
+                    usize::from(again),
+                    "it has none of this frame yet"
+                );
+            }
+            let before = first.fences();
+            frame.finish().unwrap().wait().unwrap();
+            let (fences, others) = (first.fences(), second.fences());
+            assert_eq!((fences.len(), others.len()), (1, 1));
+            assert!(Arc::ptr_eq(&fences[0], &others[0]));
+            assert!(before.iter().all(|before| !Arc::ptr_eq(before, &fences[0])));
+        }
+    }
+
+    #[test]
+    fn each_renderer_that_reads_a_texture_has_a_fence_there_until_it_is_written() {
+        let mut renderer = test_renderer();
+        let context =
+            EGLContext::new_shared(renderer.egl_context().display(), renderer.egl_context()).unwrap();
+        let mut other = unsafe { GlesRenderer::new(context) }.unwrap();
+        let texture = a_texture(&mut renderer);
+        for (renderer, fences) in [(&mut renderer, 1), (&mut other, 2)] {
+            for _ in 0..2 {
+                let mut target: GlesTexture =
+                    renderer.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+                let mut target = renderer.bind(&mut target).unwrap();
+                let mut frame = renderer
+                    .render(&mut target, (2, 2).into(), Transform::Normal)
+                    .unwrap();
+                draw(&mut frame, &texture);
+                frame.finish().unwrap().wait().unwrap();
+                assert_eq!(texture.fences().len(), fences);
+            }
+        }
+        renderer
+            .update_memory(&texture, &[1u8; 16], Rectangle::from_size((2, 2).into()))
+            .unwrap();
+        assert_eq!(texture.fences().len(), 0, "both were done");
+    }
+
+    #[test]
+    fn a_frame_that_is_never_finished_holds_no_other_renderer_up() {
+        let mut renderer = test_renderer();
+        let context =
+            EGLContext::new_shared(renderer.egl_context().display(), renderer.egl_context()).unwrap();
+        let texture = a_texture(&mut renderer);
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+        let mut target = renderer.bind(&mut target).unwrap();
+        let mut frame = renderer
+            .render(&mut target, (2, 2).into(), Transform::Normal)
+            .unwrap();
+        draw(&mut frame, &texture);
+        // Joined while the frame is there.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut other = unsafe { GlesRenderer::new(context) }.unwrap();
+                let written = other.update_memory(&texture, &[2u8; 16], Rectangle::from_size((2, 2).into()));
+                assert!(matches!(written, Err(GlesError::TextureInUse)));
+            });
+        });
+        frame.finish().unwrap().wait().unwrap();
+    }
+
+    #[test]
+    fn a_frame_is_finished_in_its_own_context() {
+        let mut renderer = test_renderer();
+        let context =
+            EGLContext::new_shared(renderer.egl_context().display(), renderer.egl_context()).unwrap();
+        let mut other = unsafe { GlesRenderer::new(context) }.unwrap();
+        let texture = a_texture(&mut renderer);
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+        let mut target = renderer.bind(&mut target).unwrap();
+        let mut frame = renderer
+            .render(&mut target, (2, 2).into(), Transform::Normal)
+            .unwrap();
+        draw(&mut frame, &texture);
+        let all = Rectangle::from_size((2, 2).into());
+        let written = other.update_memory(&texture, &[2u8; 16], all);
+        assert!(
+            matches!(written, Err(GlesError::TextureInUse)),
+            "it can not finish meanwhile"
+        );
+        let bound = other.bind(&mut texture.clone()).map(drop);
+        assert!(matches!(bound, Err(GlesError::TextureInUse)));
+        assert!(
+            frame.renderer().as_mut().egl_context().is_current(),
+            "what does not work leaves the frame its context"
+        );
+        other.with_context(|_| ()).unwrap();
+        assert!(other.egl_context().is_current());
+        let mut others: GlesTexture = other.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+        let mut target = other.bind(&mut others).unwrap();
+        let mut second = other
+            .render(&mut target, (2, 2).into(), Transform::Normal)
+            .unwrap();
+        frame.finish().unwrap().wait().unwrap();
+        second
+            .clear(
+                Color32F::new(1., 0., 1., 1.),
+                &[Rectangle::from_size((2, 2).into())],
+            )
+            .unwrap();
+        second.finish().unwrap().wait().unwrap();
+        drop(target);
+        let copied = other.copy_texture(&others, all, Fourcc::Abgr8888).unwrap();
+        assert_eq!(
+            other.map_texture(&copied).unwrap(),
+            [255, 0, 255, 255].repeat(4),
+            "the frame that was begun meanwhile goes on in its own"
+        );
+        other.update_memory(&texture, &[2u8; 16], all).unwrap();
+    }
+
+    #[test]
+    fn a_frame_that_is_finished_without_a_current_context_leaves_none() {
+        let mut renderer = test_renderer();
+        let texture = a_texture(&mut renderer);
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+        let mut target = renderer.bind(&mut target).unwrap();
+        let mut frame = renderer
+            .render(&mut target, (2, 2).into(), Transform::Normal)
+            .unwrap();
+        draw(&mut frame, &texture);
+        frame.renderer.egl_context().unbind().unwrap();
+        let done = frame.finish().unwrap();
+        assert!(!renderer.egl_context().is_current());
+        done.wait().unwrap();
+        assert_eq!(texture.fences().len(), 1);
+    }
+
+    #[test]
+    fn another_renderer_writes_to_a_texture_when_the_frame_that_reads_it_is_finished() {
+        let mut renderer = test_renderer();
+        let context =
+            EGLContext::new_shared(renderer.egl_context().display(), renderer.egl_context()).unwrap();
+        let texture = a_texture(&mut renderer);
+        let mut target: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (2, 2).into()).unwrap();
+        let mut target = renderer.bind(&mut target).unwrap();
+        let mut frame = renderer
+            .render(&mut target, (2, 2).into(), Transform::Normal)
+            .unwrap();
+        draw(&mut frame, &texture);
+
+        let all = Rectangle::from_size((2, 2).into());
+        // The frame's own renderer has its commands in order.
+        let mut own = frame.renderer();
+        own.as_mut().update_memory(&texture, &[1u8; 16], all).unwrap();
+        drop(own);
+
+        let (tell, told) = mpsc::channel();
+        let written = texture.clone();
+        let writes = std::thread::spawn(move || {
+            let mut other = unsafe { GlesRenderer::new(context) }.unwrap();
+            tell.send("begins").unwrap();
+            other.update_memory(&written, &[2u8; 16], all).unwrap();
+            tell.send("done").unwrap();
+        });
+        assert_eq!(told.recv().unwrap(), "begins");
+        let wait = std::time::Duration::from_millis(200);
+        assert!(told.recv_timeout(wait).is_err(), "it did not wait for the frame");
+        frame.finish().unwrap().wait().unwrap();
+        assert_eq!(told.recv().unwrap(), "done");
+        writes.join().unwrap();
+        let read = renderer
+            .copy_texture(&texture, Rectangle::from_size((2, 2).into()), Fourcc::Abgr8888)
+            .unwrap();
+        assert_eq!(renderer.map_texture(&read).unwrap(), [2u8; 16]);
     }
 
     /// A device with configs for pbuffers, which are the window surfaces of a machine without a display.
