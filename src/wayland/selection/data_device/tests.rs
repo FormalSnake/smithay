@@ -478,7 +478,10 @@ struct Dragging {
 
 impl Dragging {
     fn new() -> Self {
-        let mut f = Fixture::new();
+        Self::of(Fixture::new())
+    }
+
+    fn of(mut f: Fixture) -> Self {
         f.focus(0);
         f.start_drag();
         let source = Arc::new(f.server.dragged.take().unwrap());
@@ -523,6 +526,16 @@ impl Dragging {
 }
 
 impl Fixture {
+    /// Has the target hear of everything twice, as an app with two toolkits in it does.
+    fn add_device(&mut self) {
+        let peer = &self.peers[1];
+        let qh = peer.queue.handle();
+        let manager: wl_data_device_manager::WlDataDeviceManager = peer.globals.bind(&qh, 3..=3, ()).unwrap();
+        let seat: wl_seat::WlSeat = peer.globals.bind(&qh, 1..=1, ()).unwrap();
+        manager.get_data_device(&seat, &qh, ());
+        self.roundtrip();
+    }
+
     fn start_drag(&mut self) {
         let peer = &self.peers[0];
         let qh = peer.queue.handle();
@@ -583,7 +596,7 @@ fn after_the_drop_the_target_alone_chooses() {
     drag.heard();
     drag.f.server.wanted = WlDndAction::Move;
     let offer = drag.f.peers[1].app.dragged.clone().unwrap();
-    offer.set_actions(ClientAction::Copy, ClientAction::Copy);
+    offer.set_actions(ClientAction::Copy | ClientAction::Move, ClientAction::Copy);
     offer.finish();
     assert_eq!(drag.heard(), ["Copy", "finished"]);
 }
@@ -630,7 +643,9 @@ fn a_target_can_be_given_up_until_it_has_finished() {
             !drag.heard().contains(&"cancelled".into()),
             "it is not dropped yet"
         );
-        let mut drag = Dragging::new();
+        let mut f = Fixture::new();
+        f.add_device();
+        let mut drag = Dragging::of(f);
         drag.accept(ClientAction::Copy);
         drag.drop();
         let offer = drag.f.peers[1].app.dragged.clone().unwrap();
