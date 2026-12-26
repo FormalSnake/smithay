@@ -248,6 +248,7 @@ impl XWmDnd {
             x11: X11State::Active,
             wayland: WlState::Active,
             source: None,
+            offered: Vec::new(),
             waiting: Vec::new(),
             pending_configure: None,
             metadata: SourceMetadata {
@@ -464,7 +465,8 @@ impl XWmDnd {
 
             drag_state.x11 = X11State::Active;
             drag_state.told = None;
-            drag_state.metadata.mime_types = mimes;
+            drag_state.metadata.mime_types.clear();
+            drag_state.offered = mimes;
             drag_state.version = version;
         }
 
@@ -495,6 +497,11 @@ impl XWmDnd {
 
             drag_state.last_timestamp = Some(data[3]);
             drag_state.metadata.dnd_actions = actions;
+            // Only now it is known what can be done with it.
+            let offered = std::mem::take(&mut drag_state.offered);
+            if !offered.is_empty() {
+                drag_state.metadata.mime_types = offered;
+            }
 
             drag_state.send_status(&self.selection.conn, &self.selection.atoms, *drag.target)?;
         }
@@ -522,6 +529,7 @@ impl XWmDnd {
             state.source = None;
             state.x11 = X11State::Left;
             state.metadata.mime_types.clear();
+            state.offered.clear();
             state.waiting.clear();
             if !matches!(state.wayland, WlState::Active) {
                 std::mem::drop(state);
@@ -663,6 +671,8 @@ struct XwmSourceState {
     last_timestamp: Option<u32>,
     version: u32,
 
+    /// The types that the source has named, before it has said where it is and what it would do.
+    offered: Vec<String>,
     /// What the target has asked for since the drop. The source gives it once it has dropped as well.
     waiting: Vec<(String, OwnedFd)>,
 
