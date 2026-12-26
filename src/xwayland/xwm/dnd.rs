@@ -1253,6 +1253,8 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                         warn!("Unable to configure proxy dnd window: {}", err);
                         return;
                     }
+                    // The client looks for it with its next step.
+                    let _ = xwm.conn.flush();
                     drag_state.mapped = true;
                 }
             }
