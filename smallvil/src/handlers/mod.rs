@@ -59,6 +59,7 @@ impl WaylandDndGrabHandler for Smallvil {
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,
+        _origin: WlSurface,
         _icon: Option<WlSurface>,
         seat: Seat<Self>,
         serial: Serial,

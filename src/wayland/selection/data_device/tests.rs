@@ -1,23 +1,26 @@
-//! A paste of the compositor's own text while another client owns the selection.
+//! A paste of the compositor's own text while another client owns the selection, and what the two sides of a drag
+//! hear of each other.
 
 use std::{
+    any::Any,
     io::{Read, Write, pipe},
     os::{fd::AsFd, unix::net::UnixStream},
     sync::Arc,
 };
 
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child,
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop, event_created_child,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
-        wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_registry,
-        wl_seat, wl_surface,
+        wl_compositor, wl_data_device,
+        wl_data_device_manager::{self, DndAction as ClientAction},
+        wl_data_offer, wl_data_source, wl_registry, wl_seat, wl_surface,
     },
 };
 use wayland_server::{
     Display,
     backend::{ClientData, ClientId, DisconnectReason},
-    protocol::wl_surface::WlSurface,
+    protocol::{wl_data_source::WlDataSource as ServerSource, wl_surface::WlSurface},
 };
 
 use super::*;
@@ -34,6 +37,10 @@ use crate::{
 
 const MIME: &str = "text/plain;charset=utf-8";
 
+fn name_of(action: ClientAction) -> String {
+    action.iter_names().map(|(name, _)| name).collect()
+}
+
 #[derive(Default)]
 struct ServerClientData(CompositorClientState);
 
@@ -47,6 +54,11 @@ struct Server {
     data_device: DataDeviceState,
     surfaces: Vec<WlSurface>,
     new_selections: usize,
+    /// Whether a client can start a drag, and what it dragged.
+    grab: Option<GrabType>,
+    dragged: Option<ServerSource>,
+    /// The action the user wants, by the keys.
+    wanted: WlDndAction,
 }
 
 impl CompositorHandler for Server {
@@ -93,9 +105,33 @@ impl DataDeviceHandler for Server {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device
     }
+    fn action_choice(&mut self, available: WlDndAction, preferred: WlDndAction) -> WlDndAction {
+        let wanted = self.wanted & available;
+        if wanted.is_empty() {
+            default_action_chooser(available, preferred)
+        } else {
+            wanted
+        }
+    }
 }
 
-impl WaylandDndGrabHandler for Server {}
+impl WaylandDndGrabHandler for Server {
+    fn dnd_grab(&mut self, _: &WlSurface, _: &Seat<Self>, _: Serial) -> Option<GrabType> {
+        self.grab
+    }
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        _: WlSurface,
+        _: Option<WlSurface>,
+        _: Seat<Self>,
+        _: Serial,
+        _: GrabType,
+    ) {
+        let source: Box<dyn Any> = Box::new(source);
+        self.dragged = source.downcast().ok().map(|source| *source);
+    }
+}
 impl PointerConstraintsHandler for Server {}
 impl TextInputActivation for Server {}
 
@@ -109,6 +145,10 @@ struct App {
     selection: Option<wl_data_offer::WlDataOffer>,
     selections: usize,
     cancelled: bool,
+    /// Offered by the drag that is over it.
+    dragged: Option<wl_data_offer::WlDataOffer>,
+    /// What its source heard, and what its offer did.
+    heard: Vec<String>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
@@ -137,6 +177,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
             if app.source.is_none() {
                 app.selection = id;
             }
+        } else if let wl_data_device::Event::Enter { id, .. } = event {
+            app.dragged = id;
         }
     }
 
@@ -154,6 +196,16 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        app.heard.push(match &event {
+            wl_data_source::Event::Target { mime_type } => format!("target {}", mime_type.is_some()),
+            wl_data_source::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => name_of(*action),
+            wl_data_source::Event::Cancelled => "cancelled".into(),
+            wl_data_source::Event::DndFinished => "finished".into(),
+            wl_data_source::Event::DndDropPerformed => "dropped".into(),
+            _ => "other".into(),
+        });
         match event {
             wl_data_source::Event::Send { fd, .. } => {
                 std::fs::File::from(fd).write_all(b"copied").unwrap();
@@ -171,12 +223,30 @@ delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
-delegate_noop!(App: ignore wl_data_offer::WlDataOffer);
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Action {
+            dnd_action: WEnum::Value(action),
+        } = event
+        {
+            app.heard.push(name_of(action));
+        }
+    }
+}
 
 struct Peer {
     connection: Connection,
     queue: EventQueue<App>,
     globals: GlobalList,
+    surface: wl_surface::WlSurface,
     device: wl_data_device::WlDataDevice,
     app: App,
 }
@@ -199,6 +269,9 @@ impl Fixture {
             data_device: DataDeviceState::new::<Server>(&dh),
             surfaces: Vec::new(),
             new_selections: 0,
+            grab: Some(GrabType::Pointer),
+            dragged: None,
+            wanted: WlDndAction::empty(),
         };
         let mut seat = server.seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(XkbConfig::default(), 600, 25).unwrap();
@@ -230,7 +303,7 @@ impl Fixture {
         let (globals, queue) = connecting.join().unwrap();
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
-        compositor.create_surface(&qh, ());
+        let surface = compositor.create_surface(&qh, ());
         let manager: wl_data_device_manager::WlDataDeviceManager = globals.bind(&qh, 3..=3, ()).unwrap();
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ()).unwrap();
         let device = manager.get_data_device(&seat, &qh, ());
@@ -238,6 +311,7 @@ impl Fixture {
             connection,
             queue,
             globals,
+            surface,
             device,
             app: App::default(),
         });
@@ -394,4 +468,211 @@ fn paste_needs_a_focused_client() {
         vec![MIME.into()],
         "🦀"
     ));
+}
+
+/// The first client drags something that can be copied and moved, over the second one's surface.
+struct Dragging {
+    f: Fixture,
+    offer: WlOfferData<ServerSource>,
+}
+
+impl Dragging {
+    fn new() -> Self {
+        let mut f = Fixture::new();
+        f.focus(0);
+        f.start_drag();
+        let source = Arc::new(f.server.dragged.take().unwrap());
+        let (dh, target) = (f.display.handle(), f.server.surfaces[1].clone());
+        let serial = SERIAL_COUNTER.next_serial();
+        let offer = DndFocus::enter(
+            &target,
+            &mut f.server,
+            &dh,
+            source,
+            &f.seat,
+            (3., 4.).into(),
+            &serial,
+        );
+        f.roundtrip();
+        f.peers[0].app.heard.clear();
+        Self {
+            f,
+            offer: offer.unwrap(),
+        }
+    }
+
+    /// The target takes it.
+    fn accept(&mut self, preferred: ClientAction) {
+        let offer = self.f.peers[1].app.dragged.clone().unwrap();
+        offer.accept(0, Some(MIME.into()));
+        offer.set_actions(ClientAction::Copy | ClientAction::Move, preferred);
+        self.f.roundtrip();
+    }
+
+    fn drop(&mut self) {
+        assert!(self.offer.validated());
+        self.offer.drop();
+        self.f.roundtrip();
+    }
+
+    /// What the source has heard since the last time.
+    fn heard(&mut self) -> Vec<String> {
+        self.f.roundtrip();
+        std::mem::take(&mut self.f.peers[0].app.heard)
+    }
+}
+
+impl Fixture {
+    fn start_drag(&mut self) {
+        let peer = &self.peers[0];
+        let qh = peer.queue.handle();
+        let manager: wl_data_device_manager::WlDataDeviceManager = peer.globals.bind(&qh, 3..=3, ()).unwrap();
+        let source = manager.create_data_source(&qh, ());
+        source.offer(MIME.into());
+        source.set_actions(ClientAction::Copy | ClientAction::Move);
+        peer.device.start_drag(Some(&source), &peer.surface, None, 1);
+        self.roundtrip();
+    }
+}
+
+#[test]
+fn a_source_hears_what_its_target_takes() {
+    let mut drag = Dragging::new();
+    assert_eq!(
+        (drag.offer.is_answered(), drag.offer.action()),
+        (false, DndAction::None)
+    );
+    drag.accept(ClientAction::Move);
+    assert_eq!(
+        (drag.offer.is_answered(), drag.offer.action()),
+        (true, DndAction::Move)
+    );
+    assert_eq!(drag.heard(), ["target true", "Move"]);
+    let offer = drag.f.peers[1].app.dragged.clone().unwrap();
+    offer.accept(0, None);
+    drag.f.roundtrip();
+    assert_eq!(drag.heard(), ["target false"]);
+    assert!(!drag.offer.validated());
+}
+
+#[test]
+fn another_key_is_another_action_for_both() {
+    let mut drag = Dragging::new();
+    drag.f.server.wanted = WlDndAction::Copy;
+    drag.offer.choose_action(&mut drag.f.server);
+    assert!(drag.heard().is_empty(), "the target has not said what it can do");
+    drag.f.server.wanted = WlDndAction::empty();
+    drag.accept(ClientAction::Move);
+    drag.heard();
+    drag.f.peers[1].app.heard.clear();
+    for (wanted, action) in [(WlDndAction::Copy, "Copy"), (WlDndAction::empty(), "Move")] {
+        drag.f.server.wanted = wanted;
+        for _ in 0..2 {
+            drag.offer.choose_action(&mut drag.f.server);
+        }
+        assert_eq!(drag.heard(), [action]);
+        assert_eq!(std::mem::take(&mut drag.f.peers[1].app.heard), [action]);
+    }
+}
+
+#[test]
+fn after_the_drop_the_target_alone_chooses() {
+    let mut drag = Dragging::new();
+    drag.accept(ClientAction::Move);
+    drag.drop();
+    drag.heard();
+    drag.f.server.wanted = WlDndAction::Move;
+    let offer = drag.f.peers[1].app.dragged.clone().unwrap();
+    offer.set_actions(ClientAction::Copy, ClientAction::Copy);
+    offer.finish();
+    assert_eq!(drag.heard(), ["Copy", "finished"]);
+}
+
+#[test]
+fn nothing_is_finished_before_the_drop() {
+    let mut drag = Dragging::new();
+    drag.accept(ClientAction::Move);
+    drag.heard();
+    let offer = drag.f.peers[1].app.dragged.clone().unwrap();
+    offer.finish();
+    drag.f.peers[1].connection.flush().unwrap();
+    drag.f.display.dispatch_clients(&mut drag.f.server).unwrap();
+    drag.f.display.flush_clients().unwrap();
+    drag.f.peers.truncate(1);
+    assert!(drag.heard().is_empty());
+}
+
+#[test]
+fn a_target_that_goes_after_the_drop_cancels_once() {
+    for by_destroying in [false, true] {
+        let mut drag = Dragging::new();
+        drag.accept(ClientAction::Move);
+        drag.drop();
+        drag.heard();
+        if by_destroying {
+            drag.f.peers[1].app.dragged.take().unwrap().destroy();
+            drag.f.roundtrip();
+        }
+        drag.f.peers.truncate(1);
+        assert_eq!(drag.heard(), ["cancelled"], "{by_destroying}");
+        drag.offer.give_up();
+        assert!(drag.heard().is_empty());
+    }
+}
+
+#[test]
+fn a_target_can_be_given_up_until_it_has_finished() {
+    for finishes in [false, true] {
+        let mut drag = Dragging::new();
+        drag.accept(ClientAction::Copy);
+        drag.offer.give_up();
+        assert!(
+            !drag.heard().contains(&"cancelled".into()),
+            "it is not dropped yet"
+        );
+        let mut drag = Dragging::new();
+        drag.accept(ClientAction::Copy);
+        drag.drop();
+        let offer = drag.f.peers[1].app.dragged.clone().unwrap();
+        if finishes {
+            offer.finish();
+        }
+        drag.heard();
+        drag.offer.give_up();
+        drag.offer.give_up();
+        assert_eq!(drag.heard().len(), usize::from(!finishes));
+        offer.destroy();
+        assert!(drag.heard().is_empty());
+    }
+}
+
+#[test]
+fn a_client_without_a_data_device_takes_nothing() {
+    let mut f = Fixture::new();
+    f.focus(0);
+    f.peers[1].device.release();
+    f.start_drag();
+    let source = Arc::new(f.server.dragged.take().unwrap());
+    let (dh, target) = (f.display.handle(), f.server.surfaces[1].clone());
+    let serial = SERIAL_COUNTER.next_serial();
+    let offer = DndFocus::enter(
+        &target,
+        &mut f.server,
+        &dh,
+        source,
+        &f.seat,
+        (3., 4.).into(),
+        &serial,
+    )
+    .unwrap();
+    assert!(!offer.is_heard() && !offer.validated());
+}
+
+#[test]
+fn a_drag_that_is_denied_is_over() {
+    let mut f = Fixture::new();
+    f.server.grab = None;
+    f.start_drag();
+    assert!(f.server.dragged.is_none());
+    assert_eq!(f.peers[0].app.heard, ["cancelled"]);
 }

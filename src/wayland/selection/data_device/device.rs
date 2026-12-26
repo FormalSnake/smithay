@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-use super::{DataDeviceHandler, GrabType};
+use super::DataDeviceHandler;
 
 /// WlSurface role of drag and drop icon
 pub const DND_ICON_ROLE: &str = "dnd_icon";
@@ -77,72 +77,27 @@ where
                 }
 
                 let serial = Serial::from(serial);
-                if let Some(pointer) = seat.get_pointer() {
-                    if pointer.has_grab(serial) {
-                        if let Some(ref icon) = icon {
-                            if compositor::give_role(icon, DND_ICON_ROLE).is_err() {
-                                resource.post_error(
-                                    wl_data_device::Error::Role,
-                                    "Given surface already has an other role",
-                                );
-                                return;
-                            }
-                        }
-                        // The StartDrag is in response to a pointer implicit grab, all is good
-                        if let Some(source) = source {
-                            handler.dnd_requested(
-                                source,
-                                icon.clone(),
-                                seat.clone(),
-                                serial,
-                                GrabType::Pointer,
-                            );
-                        } else {
-                            handler.dnd_requested(
-                                origin,
-                                icon.clone(),
-                                seat.clone(),
-                                serial,
-                                GrabType::Pointer,
-                            );
-                        }
-
+                let Some(grab) = handler.dnd_grab(&origin, &seat, serial) else {
+                    debug!(serial = ?serial, client = ?client, "denying drag from client without implicit grab");
+                    // It waits for the end of a drag that never began.
+                    if let Some(source) = source {
+                        source.cancelled();
+                    }
+                    return;
+                };
+                if let Some(ref icon) = icon {
+                    if compositor::give_role(icon, DND_ICON_ROLE).is_err() {
+                        resource.post_error(
+                            wl_data_device::Error::Role,
+                            "Given surface already has an other role",
+                        );
                         return;
                     }
                 }
-                if let Some(touch) = seat.get_touch() {
-                    if touch.has_grab(serial) {
-                        if let Some(ref icon) = icon {
-                            if compositor::give_role(icon, DND_ICON_ROLE).is_err() {
-                                resource.post_error(
-                                    wl_data_device::Error::Role,
-                                    "Given surface already has an other role",
-                                );
-                                return;
-                            }
-                        }
-                        // The StartDrag is in response to a touch implicit grab, all is good
-                        if let Some(source) = source {
-                            handler.dnd_requested(
-                                source,
-                                icon.clone(),
-                                seat.clone(),
-                                serial,
-                                GrabType::Touch,
-                            );
-                        } else {
-                            handler.dnd_requested(
-                                origin,
-                                icon.clone(),
-                                seat.clone(),
-                                serial,
-                                GrabType::Touch,
-                            );
-                        }
-                        return;
-                    }
+                match source {
+                    Some(source) => handler.dnd_requested(source, origin, icon, seat, serial, grab),
+                    None => handler.dnd_requested(origin.clone(), origin, icon, seat, serial, grab),
                 }
-                debug!(serial = ?serial, client = ?client, "denying drag from client without implicit grab");
             }
             wl_data_device::Request::SetSelection { source, serial } => {
                 let serial = Serial::from(serial);

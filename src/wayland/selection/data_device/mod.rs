@@ -132,9 +132,24 @@ pub trait DataDeviceHandler: Sized + SelectionHandler + WaylandDndGrabHandler {
 /// Handler for wayland client initiated drag'n'drop
 #[allow(unused_variables)]
 pub trait WaylandDndGrabHandler: SeatHandler + Sized {
+    /// What a client may start a drag'n'drop with that names this serial, or `None` to deny it
+    ///
+    /// By default that is the implicit grab of the pointer or of a touch point. Override it to check that the
+    /// press went to the client of `origin`, or to accept the press of a tablet tool.
+    fn dnd_grab(&mut self, origin: &WlSurface, seat: &Seat<Self>, serial: Serial) -> Option<GrabType> {
+        if seat.get_pointer().is_some_and(|pointer| pointer.has_grab(serial)) {
+            Some(GrabType::Pointer)
+        } else if seat.get_touch().is_some_and(|touch| touch.has_grab(serial)) {
+            Some(GrabType::Touch)
+        } else {
+            None
+        }
+    }
+
     /// A client requested a drag'n'drop as response to a user pointer action
     ///
     /// * `source` - The data source provided by the client.
+    /// * `origin` - The surface where the drag started.
     /// * `icon` - The icon the client requested to be used to be associated with the cursor icon
     ///   during the drag'n'drop.
     /// * `seat` - The seat on which the DnD operation was started
@@ -143,13 +158,14 @@ pub trait WaylandDndGrabHandler: SeatHandler + Sized {
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,
+        origin: WlSurface,
         icon: Option<WlSurface>,
         seat: Seat<Self>,
         serial: Serial,
         type_: GrabType,
     ) {
         source.cancel();
-        let _ = (icon, seat, type_);
+        let _ = (origin, icon, seat, type_);
     }
 }
 
@@ -203,8 +219,62 @@ struct WlOfferState {
     active: bool,
     dropped: bool,
     accepted: bool,
+    /// The target has said whether it takes anything.
+    answered: bool,
     finished: bool,
     chosen_action: WlDndAction,
+    /// What the target can do, and what it would like most, from its last `set_actions`.
+    target_actions: Option<(WlDndAction, WlDndAction)>,
+    /// How many offers of it the client has left. It has one for each of its data devices.
+    offers: usize,
+}
+
+impl WlOfferState {
+    /// Settles on an action again, and tells both sides when it is another one.
+    fn choose<S: Source>(
+        &mut self,
+        handler: &mut impl DataDeviceHandler,
+        offers: &[&WlDataOffer],
+        source: &S,
+    ) {
+        let Some((target_actions, preferred)) = self.target_actions else {
+            return;
+        };
+        let source_actions = source
+            .metadata()
+            .map(|meta| DndAction::convert_slice(&meta.dnd_actions))
+            .unwrap_or_else(WlDndAction::empty);
+        let possible = source_actions & target_actions;
+        // After the drop the target alone decides: it has asked the user.
+        let chosen = if self.dropped {
+            default_action_chooser(possible, preferred)
+        } else {
+            handler.action_choice(possible, preferred)
+        };
+        // check that the user provided callback respects that one precise action should be chosen
+        debug_assert!(
+            [
+                WlDndAction::None,
+                WlDndAction::Move,
+                WlDndAction::Copy,
+                WlDndAction::Ask
+            ]
+            .contains(&chosen),
+            "Only one precise action should be chosen"
+        );
+        if chosen != self.chosen_action {
+            self.chosen_action = chosen;
+            for offer in offers {
+                if offer.version() >= wl_data_offer::EVT_ACTION_SINCE {
+                    offer.action(chosen);
+                }
+            }
+            source.choose_action(
+                DndAction::unwrap_single(&DndAction::vec_from_wl(chosen))
+                    .expect("We have selected a single value at this point."),
+            );
+        }
+    }
 }
 
 struct WlDndDataOffer<S: Source> {
@@ -240,6 +310,15 @@ where
         _client_id: ClientId,
         _object_id: ObjectId,
     ) {
+        // The client went away between the drop and its end. After a `destroy` there is no source any more.
+        let Some(source) = self.source.lock().unwrap().take() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        state.offers -= 1;
+        if state.offers == 0 && state.dropped && !state.finished {
+            source.cancel();
+        }
     }
 }
 
@@ -259,6 +338,7 @@ fn handle_dnd<D, S>(
     match request {
         Request::Accept { mime_type, .. } => {
             if let Some(source) = source.as_ref() {
+                data.answered = true;
                 data.accepted = match &mime_type {
                     Some(mtype) => source
                         .metadata()
@@ -292,13 +372,31 @@ fn handle_dnd<D, S>(
             }
         }
         Request::Destroy => {
-            if data.dropped && !data.finished {
-                if let Some(source) = source.as_ref() {
+            // Its end is told here or never.
+            let Some(source) = source.take() else {
+                return;
+            };
+            data.offers -= 1;
+            if data.offers == 0 && !data.finished {
+                if !data.dropped {
+                    data.accepted = false;
+                    source.accepted(None);
+                } else if offer.version() < wl_data_offer::REQ_FINISH_SINCE && data.accepted {
+                    source.finished();
+                } else {
                     source.cancel();
                 }
             }
         }
         Request::Finish => {
+            // The source of a move deletes what it has when it hears of this.
+            if !data.dropped {
+                offer.post_error(
+                    wl_data_offer::Error::InvalidFinish,
+                    "Cannot finish a data offer before the drop.",
+                );
+                return;
+            }
             if data.chosen_action.is_empty() {
                 offer.post_error(
                     wl_data_offer::Error::InvalidFinish,
@@ -309,6 +407,8 @@ fn handle_dnd<D, S>(
             if let Some(source) = source.take() {
                 if data.accepted {
                     source.finished();
+                } else {
+                    source.cancel();
                 }
             } else if data.finished {
                 offer.post_error(
@@ -340,33 +440,9 @@ fn handle_dnd<D, S>(
                     return;
                 }
 
-                let source_actions = source
-                    .metadata()
-                    .map(|meta| DndAction::convert_slice(&meta.dnd_actions))
-                    .unwrap_or_else(WlDndAction::empty);
-                let possible_actions = source_actions & dnd_actions;
-                let chosen_action = handler.action_choice(possible_actions, preferred_action);
-                // check that the user provided callback respects that one precise action should be chosen
-                debug_assert!(
-                    [
-                        WlDndAction::None,
-                        WlDndAction::Move,
-                        WlDndAction::Copy,
-                        WlDndAction::Ask
-                    ]
-                    .contains(&chosen_action),
-                    "Only one precise action should be chosen"
-                );
-                if chosen_action != data.chosen_action {
-                    data.chosen_action = chosen_action;
-                    if offer.version() >= wl_data_offer::EVT_ACTION_SINCE {
-                        offer.action(chosen_action);
-                    }
-                    source.choose_action(
-                        DndAction::unwrap_single(&DndAction::vec_from_wl(chosen_action))
-                            .expect("We have selected a single value at this point."),
-                    );
-                }
+                data.answered = true;
+                data.target_actions = Some((dnd_actions, preferred_action));
+                data.choose(handler, &[offer], &**source);
             } else if data.finished {
                 offer.post_error(
                     wl_data_offer::Error::InvalidFinish,
@@ -386,6 +462,53 @@ pub struct WlOfferData<S: Source> {
     last_source_actions: SmallVec<[DndAction; 3]>,
     #[allow(dead_code)]
     wl_offers: Vec<wl_data_offer::WlDataOffer>,
+}
+
+impl<S: Source> WlOfferData<S> {
+    /// Asks [`DataDeviceHandler::action_choice`] again, for example because the user holds another modifier now
+    ///
+    /// Does nothing before the target has said what it can do, and after the drop.
+    pub fn choose_action<D: DataDeviceHandler>(&self, handler: &mut D) {
+        let mut state = self.state.lock().unwrap();
+        if !state.active || state.dropped {
+            return;
+        }
+        state.choose(handler, &self.wl_offers.iter().collect::<Vec<_>>(), &*self.source);
+    }
+
+    /// Whether the client can hear of the drag at all. One without a data device takes nothing.
+    pub fn is_heard(&self) -> bool {
+        !self.wl_offers.is_empty()
+    }
+
+    /// Whether the target has said yet what it takes, or that it takes nothing
+    pub fn is_answered(&self) -> bool {
+        self.state.lock().unwrap().answered
+    }
+
+    /// The action that both sides were told last
+    pub fn action(&self) -> DndAction {
+        DndAction::unwrap_single(&DndAction::vec_from_wl(self.state.lock().unwrap().chosen_action))
+            .unwrap_or_default()
+    }
+
+    /// Ends the offer for a target that has not finished it since the drop, and cancels the source
+    pub fn give_up(&self) {
+        let ends = {
+            let mut state = self.state.lock().unwrap();
+            let ends = state.dropped && !state.finished;
+            state.active &= !ends;
+            ends
+        };
+        // Each offer of the client has the same source, and it is told once.
+        let sources = self.wl_offers.iter().filter_map(|offer| {
+            let data = offer.object_data()?.downcast_ref::<WlDndDataOffer<S>>()?;
+            data.source.lock().unwrap().take()
+        });
+        if ends && sources.count() > 0 {
+            self.source.cancel();
+        }
+    }
 }
 
 impl<S: Source> OfferData for WlOfferData<S> {
@@ -412,7 +535,7 @@ impl<S: Source> OfferData for WlOfferData<S> {
             .wl_offers
             .iter()
             .any(|o| o.version() >= wl_data_offer::REQ_SET_ACTIONS_SINCE);
-        data.accepted && (!requires_action || !data.chosen_action.is_empty())
+        self.is_heard() && data.accepted && (!requires_action || !data.chosen_action.is_empty())
     }
 }
 
@@ -438,8 +561,11 @@ impl<D: SeatHandler + DataDeviceHandler + 'static> DndFocus<D> for WlSurface {
             active: true,
             dropped: false,
             accepted: true,
+            answered: false,
             finished: false,
             chosen_action: WlDndAction::empty(),
+            target_actions: None,
+            offers: 0,
         }));
 
         if source.is_client_local(self) {
@@ -487,6 +613,7 @@ impl<D: SeatHandler + DataDeviceHandler + 'static> DndFocus<D> for WlSurface {
                 offers.push(offer);
             }
 
+            offer_state.lock().unwrap().offers = offers.len();
             Some(WlOfferData {
                 state: offer_state,
                 source,
