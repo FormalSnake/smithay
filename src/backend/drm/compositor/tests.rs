@@ -91,7 +91,7 @@ fn scanout_holds_the_dmabuf_until_it_is_replaced() {
 fn y_inverted_dmabuf_is_flipped() {
     for (flags, transform) in [
         (DmabufFlags::empty(), Transform::Normal),
-        (DmabufFlags::Y_INVERT, Transform::Flipped),
+        (DmabufFlags::Y_INVERT, Transform::Flipped180),
     ] {
         let dmabuf = dmabuf(flags);
         let storage = UnderlyingStorage::Dmabuf(&dmabuf);
@@ -124,4 +124,87 @@ fn skip_tests_leaves_nothing_to_test() {
     let mut untested = changed(true);
     assert!(untested.goes_untested(&previous, false));
     assert!(!untested.planes[0].1.needs_test);
+}
+
+const ALL: [Transform; 8] = [
+    Transform::Normal,
+    Transform::_90,
+    Transform::_180,
+    Transform::_270,
+    Transform::Flipped,
+    Transform::Flipped90,
+    Transform::Flipped180,
+    Transform::Flipped270,
+];
+
+/// A picture as rows of numbers.
+type Rows = Vec<Vec<u8>>;
+
+fn picture() -> Rows {
+    vec![vec![1, 2, 3], vec![4, 5, 6]]
+}
+
+fn mirrored(rows: &Rows) -> Rows {
+    rows.iter()
+        .map(|row| row.iter().rev().copied().collect())
+        .collect()
+}
+
+fn upside_down(rows: &Rows) -> Rows {
+    rows.iter().rev().cloned().collect()
+}
+
+/// By a quarter counter clockwise: the last column becomes the first row.
+fn quarter(rows: &Rows) -> Rows {
+    let columns = (0..rows[0].len()).rev();
+    columns
+        .map(|column| rows.iter().map(|row| row[column]).collect())
+        .collect()
+}
+
+/// As the protocol has it: mirrored from left to right first, and then turned counter clockwise.
+fn turned(transform: Transform, rows: &Rows) -> Rows {
+    let start = if transform.flipped() {
+        mirrored(rows)
+    } else {
+        rows.clone()
+    };
+    (0..transform.degrees() / 90).fold(start, |rows, _| quarter(&rows))
+}
+
+/// What a plane shows of a buffer, by the kernel's words for its bits.
+fn on_plane(transform: Transform, rows: &Rows) -> Rows {
+    let bits = crate::backend::drm::surface::atomic::rotation_bits(transform);
+    let (turns, reflect_x, reflect_y) = (bits & 0b1111, bits & 0b1_0000 != 0, bits & 0b10_0000 != 0);
+    assert!(turns.is_power_of_two(), "the kernel refuses {bits:#b}");
+    let start = if reflect_x { mirrored(rows) } else { rows.clone() };
+    let start = if reflect_y { upside_down(&start) } else { start };
+    (0..turns.trailing_zeros()).fold(start, |rows, _| quarter(&rows))
+}
+
+#[test]
+fn a_plane_shows_a_turned_buffer_as_the_output_is_turned() {
+    for buffer in ALL {
+        for output in ALL {
+            let shown = on_plane(
+                apply_output_transform(buffer, output),
+                &turned(buffer, &picture()),
+            );
+            assert_eq!(shown, turned(output, &picture()), "{buffer:?} on {output:?}");
+        }
+    }
+}
+
+#[test]
+fn a_plane_shows_a_buffer_that_is_upside_down_the_right_way_round() {
+    let dmabuf = dmabuf(DmabufFlags::Y_INVERT);
+    for buffer in ALL {
+        let storage = UnderlyingStorage::Dmabuf(&dmabuf);
+        let transform = apply_underlying_storage_transform(buffer, &storage);
+        let shown = on_plane(
+            apply_output_transform(transform, Transform::Normal),
+            &upside_down(&turned(buffer, &picture())),
+        );
+        assert_eq!(shown, picture(), "{buffer:?}");
+    }
 }

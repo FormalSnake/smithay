@@ -1114,12 +1114,20 @@ impl From<Transform> for DrmRotation {
             Transform::_90 => DrmRotation::ROTATE_90,
             Transform::_180 => DrmRotation::ROTATE_180,
             Transform::_270 => DrmRotation::ROTATE_270,
-            Transform::Flipped => DrmRotation::REFLECT_Y,
-            Transform::Flipped90 => DrmRotation::REFLECT_Y | DrmRotation::ROTATE_90,
-            Transform::Flipped180 => DrmRotation::REFLECT_Y | DrmRotation::ROTATE_180,
-            Transform::Flipped270 => DrmRotation::REFLECT_Y | DrmRotation::ROTATE_270,
+            // The kernel mirrors before it turns, as `wl_output` has it, and wants one of the turns in any case.
+            Transform::Flipped => DrmRotation::REFLECT_X | DrmRotation::ROTATE_0,
+            Transform::Flipped90 => DrmRotation::REFLECT_X | DrmRotation::ROTATE_90,
+            // The same as mirrored from left to right and turned upside down, and more planes can do it.
+            Transform::Flipped180 => DrmRotation::REFLECT_Y | DrmRotation::ROTATE_0,
+            Transform::Flipped270 => DrmRotation::REFLECT_X | DrmRotation::ROTATE_270,
         }
     }
+}
+
+/// The value of the property `rotation` that has a plane do this.
+#[cfg(test)]
+pub(in crate::backend::drm) fn rotation_bits(transform: Transform) -> u8 {
+    DrmRotation::from(transform).bits()
 }
 
 #[cfg(debug_assertions)]

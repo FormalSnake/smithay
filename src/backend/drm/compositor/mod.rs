@@ -4511,13 +4511,13 @@ fn apply_underlying_storage_transform(
 
     if y_inverted {
         match element_transform {
-            Transform::Normal => Transform::Flipped,
+            Transform::Normal => Transform::Flipped180,
             Transform::_90 => Transform::Flipped90,
-            Transform::_180 => Transform::Flipped180,
+            Transform::_180 => Transform::Flipped,
             Transform::_270 => Transform::Flipped270,
-            Transform::Flipped => Transform::Normal,
+            Transform::Flipped => Transform::_180,
             Transform::Flipped90 => Transform::_90,
-            Transform::Flipped180 => Transform::_180,
+            Transform::Flipped180 => Transform::Normal,
             Transform::Flipped270 => Transform::_270,
         }
     } else {
@@ -4525,73 +4525,32 @@ fn apply_underlying_storage_transform(
     }
 }
 
+/// How a plane has to turn a buffer that its client turned already, on an output that is turned.
+///
+/// All of them are `wl_output` transforms: mirrored from left to right first if they are flipped, and then turned counter
+/// clockwise.
 #[inline]
 fn apply_output_transform(transform: Transform, output_transform: Transform) -> Transform {
-    match (transform, output_transform) {
-        (Transform::Normal, output_transform) => output_transform,
-
-        (Transform::_90, Transform::Normal) => Transform::_270,
-        (Transform::_90, Transform::_90) => Transform::Normal,
-        (Transform::_90, Transform::_180) => Transform::_90,
-        (Transform::_90, Transform::_270) => Transform::_180,
-        (Transform::_90, Transform::Flipped) => Transform::Flipped270,
-        (Transform::_90, Transform::Flipped90) => Transform::Flipped,
-        (Transform::_90, Transform::Flipped180) => Transform::Flipped90,
-        (Transform::_90, Transform::Flipped270) => Transform::Flipped180,
-
-        (Transform::_180, Transform::Normal) => Transform::_180,
-        (Transform::_180, Transform::_90) => Transform::_270,
-        (Transform::_180, Transform::_180) => Transform::Normal,
-        (Transform::_180, Transform::_270) => Transform::_90,
-        (Transform::_180, Transform::Flipped) => Transform::Flipped180,
-        (Transform::_180, Transform::Flipped90) => Transform::Flipped270,
-        (Transform::_180, Transform::Flipped180) => Transform::Flipped,
-        (Transform::_180, Transform::Flipped270) => Transform::Flipped90,
-
-        (Transform::_270, Transform::Normal) => Transform::_90,
-        (Transform::_270, Transform::_90) => Transform::_180,
-        (Transform::_270, Transform::_180) => Transform::_270,
-        (Transform::_270, Transform::_270) => Transform::Normal,
-        (Transform::_270, Transform::Flipped) => Transform::Flipped90,
-        (Transform::_270, Transform::Flipped90) => Transform::Flipped180,
-        (Transform::_270, Transform::Flipped180) => Transform::Flipped270,
-        (Transform::_270, Transform::Flipped270) => Transform::Flipped,
-
-        (Transform::Flipped, Transform::Normal) => Transform::Flipped,
-        (Transform::Flipped, Transform::_90) => Transform::Flipped90,
-        (Transform::Flipped, Transform::_180) => Transform::Flipped180,
-        (Transform::Flipped, Transform::_270) => Transform::Flipped270,
-        (Transform::Flipped, Transform::Flipped) => Transform::Normal,
-        (Transform::Flipped, Transform::Flipped90) => Transform::_90,
-        (Transform::Flipped, Transform::Flipped180) => Transform::_180,
-        (Transform::Flipped, Transform::Flipped270) => Transform::_270,
-
-        (Transform::Flipped90, Transform::Normal) => Transform::Flipped270,
-        (Transform::Flipped90, Transform::_90) => Transform::Flipped,
-        (Transform::Flipped90, Transform::_180) => Transform::Flipped90,
-        (Transform::Flipped90, Transform::_270) => Transform::Flipped180,
-        (Transform::Flipped90, Transform::Flipped) => Transform::_270,
-        (Transform::Flipped90, Transform::Flipped90) => Transform::Normal,
-        (Transform::Flipped90, Transform::Flipped180) => Transform::_90,
-        (Transform::Flipped90, Transform::Flipped270) => Transform::_180,
-
-        (Transform::Flipped180, Transform::Normal) => Transform::Flipped180,
-        (Transform::Flipped180, Transform::_90) => Transform::Flipped270,
-        (Transform::Flipped180, Transform::_180) => Transform::Flipped,
-        (Transform::Flipped180, Transform::_270) => Transform::Flipped90,
-        (Transform::Flipped180, Transform::Flipped) => Transform::_180,
-        (Transform::Flipped180, Transform::Flipped90) => Transform::_270,
-        (Transform::Flipped180, Transform::Flipped180) => Transform::Normal,
-        (Transform::Flipped180, Transform::Flipped270) => Transform::_90,
-
-        (Transform::Flipped270, Transform::Normal) => Transform::Flipped90,
-        (Transform::Flipped270, Transform::_90) => Transform::Flipped180,
-        (Transform::Flipped270, Transform::_180) => Transform::Flipped270,
-        (Transform::Flipped270, Transform::_270) => Transform::Flipped,
-        (Transform::Flipped270, Transform::Flipped) => Transform::_90,
-        (Transform::Flipped270, Transform::Flipped90) => Transform::_180,
-        (Transform::Flipped270, Transform::Flipped180) => Transform::_270,
-        (Transform::Flipped270, Transform::Flipped270) => Transform::Normal,
+    // Undoing a flipped transform is the same transform, and a turn after a mirror goes the other way round.
+    let undone = if transform.flipped() {
+        transform
+    } else {
+        transform.invert()
+    };
+    let degrees = if output_transform.flipped() {
+        output_transform.degrees() + 360 - undone.degrees()
+    } else {
+        output_transform.degrees() + undone.degrees()
+    };
+    match (degrees % 360, undone.flipped() != output_transform.flipped()) {
+        (90, false) => Transform::_90,
+        (180, false) => Transform::_180,
+        (270, false) => Transform::_270,
+        (_, false) => Transform::Normal,
+        (90, true) => Transform::Flipped90,
+        (180, true) => Transform::Flipped180,
+        (270, true) => Transform::Flipped270,
+        (_, true) => Transform::Flipped,
     }
 }
 
