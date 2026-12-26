@@ -161,6 +161,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 use tracing::{debug, debug_span, info, trace, warn};
 use wayland_server::{DisplayHandle, Resource};
@@ -1408,10 +1409,7 @@ impl X11Wm {
             ?mime_type,
             "Send request from XWayland",
         );
-        if !selection.make_room() {
-            warn!("Too many transfers from X clients, leaving one out");
-            return Ok(());
-        }
+        selection.make_room_for_pending();
 
         let atom = atom_from_mime(&mime_type, &self.conn, &self.atoms)?
             .ok_or(SelectionError::UnableToDetermineAtom)?;
@@ -2112,9 +2110,12 @@ where
                     }
                 }
                 _ => {
-                    let transfer = if let Some(transfer) = selection.incoming.get_mut(&n.requestor) {
-                        transfer
-                    } else {
+                    // Any client can send another answer, whose data would add to what waits to be written.
+                    if selection.incoming.contains_key(&n.requestor) {
+                        debug!("Ignoring a second answer for {}", n.requestor);
+                        return Ok(());
+                    }
+                    let transfer = {
                         // create incoming transfer
                         let Some((window, fd)) =
                             selection.pending_transfers.lock().unwrap().remove(&n.requestor)
@@ -2191,6 +2192,7 @@ where
                             source_data: Vec::new(),
                             incr_done: false,
                         };
+                        selection.make_room_for_incoming(loop_handle);
                         selection.incoming.insert(incoming_window, transfer);
                         selection.incoming.get_mut(&incoming_window).unwrap()
                     };
@@ -2328,20 +2330,19 @@ where
                             return Ok(());
                         }
 
-                        if selection.outgoing.len() >= MAX_TRANSFERS
-                            && !selection.outgoing.contains_key(&n.requestor)
-                        {
-                            warn!("Too many transfers to X clients, refusing one");
-                            send_selection_notify_resp(&conn, &n, false)?;
+                        // Only the children of the root window are watched from the start. The client can
+                        // name any window, also the root or one of ours, whose events must go on.
+                        let Some(attributes) = conn.get_window_attributes(n.requestor)?.reply_unchecked()?
+                        else {
+                            debug!(requestor = n.requestor, "Requestor is gone");
                             return Ok(());
-                        }
-
-                        // Only the children of the root window are watched from the start.
-                        if !xwm.windows.iter().any(|x| x.window_id() == n.requestor) {
+                        };
+                        let watched = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+                        if !attributes.your_event_mask.contains(watched) {
                             conn.change_window_attributes(
                                 n.requestor,
                                 &ChangeWindowAttributesAux::new()
-                                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+                                    .event_mask(attributes.your_event_mask | watched),
                             )?;
                         }
 
@@ -2368,6 +2369,8 @@ where
                                 transfer.destroy(loop_handle);
                             }
                         }
+
+                        selection.make_room_for_outgoing(loop_handle)?;
 
                         let requestor = n.requestor;
                         let atom = selection.atom;
@@ -2447,6 +2450,7 @@ where
                             request: n,
                             property_set: false,
                             paused: false,
+                            began: Instant::now(),
                             flush_property_on_delete: false,
                             sent_finished: false,
                         };
