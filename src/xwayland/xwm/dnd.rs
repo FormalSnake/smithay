@@ -1,8 +1,6 @@
 use std::{
     any::Any,
-    cmp,
-    collections::HashMap,
-    fmt,
+    cmp, fmt,
     os::fd::OwnedFd,
     sync::{
         Arc, Mutex, Weak,
@@ -11,7 +9,6 @@ use std::{
 };
 
 use calloop::LoopHandle;
-use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use smallvec::SmallVec;
 use tracing::{debug, trace, warn};
@@ -22,7 +19,7 @@ use x11rb::{
     connection::Connection as _,
     errors::{ConnectionError, ReplyOrIdError},
     protocol::{
-        xfixes::SelectionNotifyEvent,
+        xfixes::{SelectionEvent, SelectionNotifyEvent},
         xproto::{
             Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
             CreateWindowAux, EventMask, PropMode, Screen, StackMode, Window as X11Window, WindowClass,
@@ -44,7 +41,7 @@ use crate::{
         X11Surface, XwmHandler,
         xwm::{
             Atoms, OwnedX11Window, XwmId, atom_from_mime, atoms_from_mimes, mimes_from_atoms,
-            selection::XWmSelection,
+            selection::{MAX_TRANSFERS, PendingTransfers, XWmSelection, make_room},
         },
     },
 };
@@ -57,6 +54,7 @@ const MIN_DND_VERSION: u32 = 2;
 #[derive(Debug)]
 pub struct XWmDnd {
     pub selection: XWmSelection,
+    root: X11Window,
     pub active_offer: Option<XwmActiveOffer>,
     pub active_drag: Option<XwmActiveDrag>,
     pub xdnd_active: Arc<AtomicBool>,
@@ -77,6 +75,7 @@ impl XWmDnd {
 
         Ok(XWmDnd {
             selection,
+            root: screen.root,
             active_offer: None,
             active_drag: None,
             xdnd_active: Arc::new(AtomicBool::new(false)),
@@ -105,21 +104,34 @@ impl XWmDnd {
     pub fn window_destroyed<D>(&mut self, window: &X11Window, loop_handle: &LoopHandle<'_, D>) -> bool {
         let mut res = self.selection.window_destroyed(window, loop_handle);
         if let Some(active_drag) = self.active_drag.as_ref() {
-            if active_drag.owner == *window
-                || active_drag
-                    .state
-                    .lock()
-                    .unwrap()
-                    .source
-                    .as_ref()
-                    .is_some_and(|w| w == window)
-            {
-                self.active_drag.take();
-                self.xdnd_active.store(false, Ordering::Release);
+            let source = active_drag.state.lock().unwrap().source;
+            if active_drag.owner == *window || source.as_ref() == Some(window) {
+                self.end_active_drag();
                 res = true;
             }
         }
+        let is_target = |offer: &XwmActiveOffer| offer.state.lock().unwrap().target == *window;
+        if let Some(offer) = self.active_offer.take_if(|offer| is_target(offer)) {
+            offer.end();
+            res = true;
+        }
         res
+    }
+
+    /// Ends all drags with X clients, on both sides.
+    pub fn end(&mut self) {
+        self.end_active_drag();
+        if let Some(offer) = self.active_offer.take() {
+            offer.end();
+        }
+    }
+
+    /// The drag of the X client is over.
+    fn end_active_drag(&mut self) {
+        if let Some(drag) = self.active_drag.take() {
+            drag.state.lock().unwrap().x11 = X11State::Finished;
+        }
+        self.xdnd_active.store(false, Ordering::Release);
     }
 
     pub fn has_window(&self, window: &X11Window) -> bool {
@@ -151,67 +163,44 @@ impl XWmDnd {
             return Ok(());
         }
 
-        if xwm.dnd.active_offer.is_some() {
-            // rough X11 client tries to take over the selection, take it back.
-            xwm.conn
-                .set_selection_owner(*xwm.dnd.selection.window, xwm.atoms.XdndSelection, CURRENT_TIME)?;
-            return Ok(());
+        if let Some(offer) = xwm.dnd.active_offer.as_ref() {
+            if !offer.state.lock().unwrap().dropped {
+                // rough X11 client tries to take over the selection, take it back.
+                xwm.conn.set_selection_owner(
+                    *xwm.dnd.selection.window,
+                    xwm.atoms.XdndSelection,
+                    CURRENT_TIME,
+                )?;
+                return Ok(());
+            }
+            // The target has not said that it is done with what was dropped, and can read no more of it.
+            offer.end();
+            xwm.dnd.active_offer = None;
         }
 
         if let Some(active_drag) = xwm.dnd.active_drag.as_ref() {
-            if active_drag.owner == xwm.dnd.selection.owner
-                && active_drag.state.lock().unwrap().x11 != X11State::Finished
+            if active_drag.owner == xwm.dnd.selection.owner && active_drag.state.lock().unwrap().is_going_on()
             {
                 warn!("Got another selection notify for an already active grab. Ignoring...");
                 return Ok(());
-            } else {
-                // new drag, ours is presumably outdated/stale now
-                debug!("Dropping stale Xwm drag");
-
-                let active_drag = xwm.dnd.active_drag.take().unwrap();
-                active_drag.state.lock().unwrap().x11 = X11State::Finished;
-                xwm.dnd.xdnd_active.store(false, Ordering::Release);
             }
+            // new drag, ours is presumably outdated/stale now
+            debug!("Dropping stale Xwm drag");
+            xwm.dnd.end_active_drag();
         }
 
         if event.owner == x11rb::NONE {
             trace!("XDND selection went away");
-            xwm.dnd.active_drag.take();
-            xwm.dnd.xdnd_active.store(false, Ordering::Release);
+            if event.subtype != SelectionEvent::SET_SELECTION_OWNER {
+                // The client is gone and answers nothing any more.
+                xwm.dnd.selection.pending_transfers.lock().unwrap().clear();
+            }
+            xwm.dnd.end_active_drag();
             return Ok(());
         }
 
         trace!("New XDND selection from {}", event.owner);
-        // figure out, if we have a grab
-        let ptr_grab = data
-            .seat_state()
-            .seats
-            .iter()
-            .flat_map(|seat| {
-                seat.get_pointer().and_then(|ptr| {
-                    ptr.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
-                        .filter(|(_, _, start_data)| start_data.button == BTN_LEFT)
-                })
-            })
-            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
-
-        let touch_grab = data
-            .seat_state()
-            .seats
-            .iter()
-            .flat_map(|seat| {
-                seat.get_touch().and_then(|touch| {
-                    touch.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
-                })
-            })
-            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
-
-        if ptr_grab.is_none() && touch_grab.is_none() {
-            return Ok(());
-        }
-
         // create our drop proxy
-        let xwm = data.xwm_state(id);
         let window = xwm.conn.generate_id()?;
         xwm.conn.create_window(
             xwm.screen.root_depth,
@@ -253,12 +242,15 @@ impl XWmDnd {
             x11: X11State::Active,
             wayland: WlState::Active,
             source: None,
+            waiting: Vec::new(),
             pending_configure: None,
             metadata: SourceMetadata {
                 mime_types: vec![],
                 dnd_actions: SmallVec::new_const(),
             },
+            accepts: false,
             active_action: DndAction::None,
+            told: None,
             last_timestamp: None,
             version: 0,
         }));
@@ -266,6 +258,7 @@ impl XWmDnd {
             xwm: id,
             conn: Arc::downgrade(&xwm.conn),
             atoms: xwm.atoms,
+            root: xwm.screen.root,
             target: window.clone(),
             state: state.clone(),
             pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
@@ -274,9 +267,41 @@ impl XWmDnd {
             target: window,
             owner: xwm.dnd.selection.owner,
             state,
-            pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
         });
         xwm.dnd.xdnd_active.store(true, Ordering::Release);
+
+        let Some(source) = data.xdnd_requested(id, source) else {
+            return Ok(());
+        };
+
+        // figure out, if we have a grab
+        let ptr_grab = data
+            .seat_state()
+            .seats
+            .iter()
+            .flat_map(|seat| {
+                seat.get_pointer().and_then(|ptr| {
+                    ptr.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                        .filter(|(_, _, start_data)| start_data.button == BTN_LEFT)
+                })
+            })
+            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
+
+        let touch_grab = data
+            .seat_state()
+            .seats
+            .iter()
+            .flat_map(|seat| {
+                seat.get_touch().and_then(|touch| {
+                    touch.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                })
+            })
+            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
+
+        if ptr_grab.is_none() && touch_grab.is_none() {
+            data.xwm_state(id).dnd.end_active_drag();
+            return Ok(());
+        }
 
         // create the DndGrab
         match (ptr_grab, touch_grab) {
@@ -303,105 +328,74 @@ impl XWmDnd {
         Ok(())
     }
 
-    pub fn handle_status(
-        &mut self,
-        window: &X11Surface,
-        status_msg: ClientMessageData,
-        atoms: &Atoms,
-        client_scale: Arc<AtomicF64>,
-    ) {
-        if let Some(offer) = self.active_offer.as_ref() {
-            let data = status_msg.as_data32();
-            let mut offer_state = offer.state.lock().unwrap();
+    pub fn handle_status(&mut self, status_msg: ClientMessageData) {
+        let Some(offer) = self.active_offer.as_ref() else {
+            return;
+        };
+        let data = status_msg.as_data32();
+        let mut state = offer.state.lock().unwrap();
+        if state.target != data[0] || state.sent_drop {
+            return;
+        }
 
-            if offer_state.target == data[0] {
-                let mut pos_update = false;
-                offer_state.client_accepts = (data[1] & 1) != 0;
+        let accepts = (data[1] & 1) != 0;
+        let named = if state.version > 1 {
+            DndAction::from_x(data[4], &state.atoms)
+        } else {
+            DndAction::Copy
+        };
+        let action = [named, DndAction::Copy]
+            .into_iter()
+            .find(|action| accepts && state.supported_actions.contains(action))
+            .unwrap_or_default();
+        if state.client_accepts != accepts || !state.answered {
+            // It does not say which type it would take.
+            let mime_type = self.selection.mime_types.first().filter(|_| accepts);
+            offer.source.accepted(mime_type.cloned());
+        }
+        if state.action != action {
+            offer.source.choose_action(action);
+        }
+        state.answered = true;
+        state.client_accepts = accepts;
+        state.action = action;
 
-                if !offer_state.dropped {
-                    let old_action = offer_state.preferred_action;
-                    let new_action = DndAction::from_x(data[4], atoms);
-                    if offer_state.supported_actions.contains(&new_action) {
-                        offer_state.preferred_action = new_action;
-                    } else if offer_state.supported_actions.contains(&DndAction::Copy) {
-                        offer_state.preferred_action = DndAction::Copy;
-                    } else {
-                        offer_state.preferred_action = DndAction::None;
-                    }
+        // TODO: rectangle in data[2] and data[3] for optimizations
 
-                    offer.source.choose_action(offer_state.preferred_action);
-                    if old_action != offer_state.preferred_action {
-                        pos_update = true;
-                    }
-                }
-
-                // TODO: rectangle in data[2] and data[3] for optimizations
-
-                offer_state.pos_pending = false;
-                if let Some(pos) = offer_state
-                    .pos_cached
-                    .take()
-                    .or(pos_update.then_some(offer_state.last_pos))
-                {
-                    let location = (window.last_configure().loc + pos.to_i32_round())
-                        .to_client_precise_round::<_, i32>(client_scale.load(Ordering::Acquire));
-
-                    let data = [
-                        *self.selection.window,
-                        0,
-                        ((location.x << 16) | location.y) as u32,
-                        CURRENT_TIME,
-                        offer_state.preferred_action.to_x(atoms),
-                    ];
-
-                    if let Err(err) = self.selection.conn.send_event(
-                        false,
-                        window.window_id(),
-                        EventMask::NO_EVENT,
-                        ClientMessageEvent::new(32, window.window_id(), atoms.XdndPosition, data),
-                    ) {
-                        warn!("Failed to send DND_POSITION event: {:?}", err);
-                    }
-                    let _ = self.selection.conn.flush();
-                    offer_state.pos_pending = true;
-                } else if offer_state.dropped {
-                    // finish drop
-
-                    offer.source.drop_performed();
-
-                    let data = [*self.selection.window, 0, CURRENT_TIME, 0, 0];
-                    if let Err(err) = self.selection.conn.send_event(
-                        false,
-                        window.window_id(),
-                        EventMask::NO_EVENT,
-                        ClientMessageEvent::new(32, window.window_id(), self.selection.atoms.XdndDrop, data),
-                    ) {
-                        warn!("Failed to send DND_DROP event: {:?}", err);
-                    }
-                    let _ = self.selection.conn.flush();
-                }
-            }
+        state.pos_pending = false;
+        if state.pos_waits {
+            state.send_position();
+        } else if state.dropped && !state.send_drop() {
+            offer.source.cancel();
+            std::mem::drop(state);
+            self.active_offer.take();
         }
     }
 
     pub fn handle_finished(&mut self, status_msg: ClientMessageData) {
-        if let Some(offer) = self.active_offer.as_ref() {
-            let offer_state = offer.state.lock().unwrap();
-            let data = status_msg.as_data32();
-            trace!("Got XDND finished msg: {:?}", data);
-
-            if data[0] != offer_state.target {
-                return;
-            }
-
-            if !offer_state.dropped {
-                return;
-            }
-
-            offer.source.finished();
-            std::mem::drop(offer_state);
-            self.active_offer.take();
+        let Some(offer) = self.active_offer.as_ref() else {
+            return;
+        };
+        let data = status_msg.as_data32();
+        trace!("Got XDND finished msg: {:?}", data);
+        let state = offer.state.lock().unwrap();
+        if data[0] != state.target || !state.sent_drop {
+            return;
         }
+
+        // Only since this version it says how it went.
+        let says = state.version >= 5;
+        if says && (data[1] & 1) == 0 {
+            offer.source.cancel();
+        } else {
+            let action = DndAction::from_x(data[2], &state.atoms);
+            if says && action != state.action && state.supported_actions.contains(&action) {
+                offer.source.choose_action(action);
+            }
+            offer.source.finished();
+        }
+        std::mem::drop(state);
+        self.active_offer.take();
     }
 
     pub fn transfer(&mut self, mime_type: impl AsRef<str>, send_fd: OwnedFd) {
@@ -460,6 +454,7 @@ impl XWmDnd {
             };
 
             drag_state.x11 = X11State::Active;
+            drag_state.told = None;
             drag_state.metadata.mime_types = mimes;
             drag_state.version = version;
         }
@@ -479,7 +474,6 @@ impl XWmDnd {
                 );
                 return Ok(());
             }
-            let source = data[0];
 
             let mut actions = SmallVec::from_elem(DndAction::Copy, 1); // copy is always supported on XDND
             if drag_state.version > 1 {
@@ -493,55 +487,7 @@ impl XWmDnd {
             drag_state.last_timestamp = Some(data[3]);
             drag_state.metadata.dnd_actions = actions;
 
-            let mut flags = 1 << 1;
-            if !matches!(&drag_state.wayland, WlState::Cancelled)
-                && drag_state.active_action != DndAction::None
-            {
-                flags |= 1 << 0;
-            }
-            let data = [
-                *drag.target,
-                flags,
-                0,
-                0,
-                drag_state.active_action.to_x(&self.selection.atoms),
-            ];
-            self.selection.conn.send_event(
-                false,
-                source,
-                EventMask::NO_EVENT,
-                ClientMessageEvent::new(32, source, self.selection.atoms.XdndStatus, data),
-            )?;
-            self.selection.conn.flush()?;
-
-            if matches!(&drag_state.wayland, &WlState::GotFd(_, _)) {
-                let mut wl_state = WlState::Active;
-                std::mem::swap(&mut drag_state.wayland, &mut wl_state);
-
-                let WlState::GotFd(mime_type, fd) = wl_state else {
-                    unreachable!()
-                };
-
-                let Some(atom) = atom_from_mime(&mime_type, &self.selection.conn, &self.selection.atoms)?
-                else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-                    return Ok(());
-                };
-
-                drag.pending_transfers
-                    .lock()
-                    .unwrap()
-                    .insert(*drag.target, (drag.target.clone(), fd));
-
-                self.selection.conn.convert_selection(
-                    drag.owner,
-                    self.selection.atoms.XdndSelection,
-                    atom,
-                    self.selection.atoms._WL_SELECTION,
-                    drag_state.last_timestamp.unwrap(),
-                )?;
-                self.selection.conn.flush()?;
-            }
+            drag_state.send_status(&self.selection.conn, &self.selection.atoms, *drag.target)?;
         }
         Ok(())
     }
@@ -560,101 +506,97 @@ impl XWmDnd {
                 );
                 return Ok(());
             }
-            let _ = state.source.take();
-
+            // It can be on an X11 window now, or have ended the drag. When it comes back it says anew what it has.
+            state.source = None;
             state.x11 = X11State::Left;
-
-            if matches!(&state.wayland, &WlState::GotFd(_, _) | &WlState::Dropped) {
-                state.wayland = WlState::Finished;
-            }
-            if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
+            state.metadata.mime_types.clear();
+            state.waiting.clear();
+            if !matches!(state.wayland, WlState::Active) {
                 std::mem::drop(state);
-                self.active_drag.take();
-                self.xdnd_active.store(false, Ordering::Release);
+                self.end_active_drag();
             }
         }
         Ok(())
     }
 
     pub fn handle_drop(&mut self, drop_msg: ClientMessageData) -> Result<(), ReplyOrIdError> {
-        if let Some(drag) = self.active_drag.take() {
-            let mut state = drag.state.lock().unwrap();
-            self.xdnd_active.store(false, Ordering::Release);
+        let Some(drag) = self.active_drag.as_ref() else {
+            return Ok(());
+        };
+        let mut state = drag.state.lock().unwrap();
+        let data = drop_msg.as_data32();
+        trace!("Got XDND drop msg: {:?}", data);
 
-            let data = drop_msg.as_data32();
-            trace!("Got XDND drop msg: {:?}", data);
-
-            if state.source.is_none_or(|w| w != data[0]) {
-                debug!(
-                    "Received XdndDrop from unknown source (got: {}, expected: {:?}), ignoring..",
-                    data[0], state.source
-                );
-                return Ok(());
-            }
-            let source = data[0];
-
-            let conn = &self.selection.conn;
-            let atoms = &self.selection.atoms;
-
-            let failed = || -> Result<(), ReplyOrIdError> {
-                drag.pending_transfers.lock().unwrap().remove(&drag.target);
-
-                let data = [*drag.target, 0, 0, 0, 0];
-                conn.send_event(
-                    false,
-                    source,
-                    EventMask::NO_EVENT,
-                    ClientMessageEvent::new(32, source, atoms.XdndFinished, data),
-                )?;
-                conn.flush()?;
-
-                Ok(())
-            };
-
-            if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
-                failed()?;
-                return Ok(());
-            }
-
-            if state.version >= 1 {
-                state.last_timestamp = Some(data[2]);
-            }
-
-            if matches!(&state.wayland, &WlState::GotFd(_, _)) {
-                let mut wl_state = WlState::Dropped;
-                std::mem::swap(&mut state.wayland, &mut wl_state);
-
-                let WlState::GotFd(mime_type, fd) = wl_state else {
-                    unreachable!()
-                };
-
-                drag.pending_transfers
-                    .lock()
-                    .unwrap()
-                    .insert(*drag.target, (drag.target.clone(), fd));
-
-                let Some(atom) = atom_from_mime(&mime_type, &self.selection.conn, &self.selection.atoms)?
-                else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-
-                    failed()?;
-                    return Ok(());
-                };
-
-                conn.convert_selection(
-                    drag.owner,
-                    atoms.XdndSelection,
-                    atom,
-                    atoms._WL_SELECTION,
-                    state.last_timestamp.unwrap_or(x11rb::CURRENT_TIME),
-                )?;
-                conn.flush()?;
-            }
-
-            state.x11 = X11State::Dropped;
+        if state.source.is_none_or(|w| w != data[0]) {
+            debug!(
+                "Received XdndDrop from unknown source (got: {}, expected: {:?}), ignoring..",
+                data[0], state.source
+            );
+            return Ok(());
         }
-        Ok(())
+
+        let conn = &self.selection.conn;
+        let atoms = &self.selection.atoms;
+        state.x11 = X11State::Dropped;
+        if state.version >= 1 {
+            state.last_timestamp = Some(data[2]);
+        }
+        let done = match state.wayland {
+            WlState::Cancelled => state.send_finished(conn, atoms, *drag.target, false),
+            // The target had read all of it before.
+            WlState::Finished => state.send_finished(conn, atoms, *drag.target, true),
+            WlState::Active | WlState::Dropped => {
+                let time = state.last_timestamp.unwrap_or(CURRENT_TIME);
+                let root = self.root;
+                let pending = &self.selection.pending_transfers;
+                let mut waiting = std::mem::take(&mut state.waiting).into_iter();
+                waiting.try_for_each(|(mime_type, fd)| {
+                    ask_for_data(conn, atoms, root, pending, &mime_type, fd, time)
+                })
+            }
+        };
+        std::mem::drop(state);
+        self.active_drag = None;
+        self.xdnd_active.store(false, Ordering::Release);
+        done
     }
+}
+
+/// Has the source of a drag write its data, into a window that is for this alone.
+fn ask_for_data(
+    conn: &Arc<RustConnection>,
+    atoms: &Atoms,
+    root: X11Window,
+    pending: &Mutex<PendingTransfers>,
+    mime_type: &str,
+    fd: OwnedFd,
+    time: u32,
+) -> Result<(), ReplyOrIdError> {
+    let Some(atom) = atom_from_mime(mime_type, conn, atoms)? else {
+        warn!("Unable to determine atom for mime_type ({})", mime_type);
+        return Ok(());
+    };
+    let window = conn.generate_id()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?;
+    let window = OwnedX11Window::new(window, conn);
+    conn.convert_selection(*window, atoms.XdndSelection, atom, atoms._WL_SELECTION, time)?;
+    conn.flush()?;
+    let mut pending = pending.lock().unwrap();
+    make_room(&mut pending);
+    pending.insert(*window, (window, fd));
+    Ok(())
 }
 
 impl DndAction {
@@ -685,12 +627,11 @@ enum X11State {
     Finished,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WlState {
     Active,
     Cancelled,
     Dropped,
-    GotFd(String, OwnedFd),
     Finished,
 }
 
@@ -703,11 +644,75 @@ struct XwmSourceState {
     mapped: bool,
     pending_configure: Option<(u16, u16)>,
 
+    /// The target takes it, and what it would do with it.
+    accepts: bool,
     active_action: DndAction,
+    /// What the source was told of that last.
+    told: Option<DndAction>,
     last_timestamp: Option<u32>,
     version: u32,
 
+    /// What the target has asked for since the drop. The source gives it once it has dropped as well.
+    waiting: Vec<(String, OwnedFd)>,
+
     metadata: SourceMetadata,
+}
+
+impl XwmSourceState {
+    /// Neither side has ended it.
+    fn is_going_on(&self) -> bool {
+        self.wayland == WlState::Active && matches!(self.x11, X11State::Active | X11State::Left)
+    }
+
+    fn answer(&self) -> DndAction {
+        match self.active_action {
+            _ if !self.accepts || self.wayland == WlState::Cancelled => DndAction::None,
+            // A target of an old version names none.
+            DndAction::None => DndAction::Copy,
+            action => action,
+        }
+    }
+
+    /// Tells the source what the target makes of it.
+    fn send_status(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+        target: X11Window,
+    ) -> Result<(), ConnectionError> {
+        let Some(source) = self.source.filter(|_| self.x11 == X11State::Active) else {
+            return Ok(());
+        };
+        let action = self.answer();
+        self.told = Some(action);
+        // It is to go on saying where it is.
+        let flags = (1 << 1) | u32::from(action != DndAction::None);
+        let data = [target, flags, 0, 0, action.to_x(atoms)];
+        let message = ClientMessageEvent::new(32, source, atoms.XdndStatus, data);
+        conn.send_event(false, source, EventMask::NO_EVENT, message)?;
+        conn.flush()
+    }
+
+    /// Tells the source how the drop went.
+    fn send_finished(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+        target: X11Window,
+        is_taken: bool,
+    ) -> Result<(), ReplyOrIdError> {
+        self.x11 = X11State::Finished;
+        let Some(source) = self.source else {
+            return Ok(());
+        };
+        let action = if is_taken { self.answer() } else { DndAction::None };
+        let data = [target, u32::from(is_taken), action.to_x(atoms), 0, 0];
+        trace!("Sending XdndFinished: {:?}", data);
+        let message = ClientMessageEvent::new(32, source, atoms.XdndFinished, data);
+        conn.send_event(false, source, EventMask::NO_EVENT, message)?;
+        conn.flush()?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -716,27 +721,75 @@ pub struct XwmActiveDrag {
     owner: X11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
-    pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
 }
 
+/// A drag of an X client as a [`Source`]
+///
+/// The client goes on with the drag by itself: it has to go on hearing of the pointer until the button is let go, and
+/// of that after the drop was performed here. Over anything that is no X11 window it finds a window of ours, by which
+/// it says what it has. It has no types before that.
 #[derive(Debug)]
 pub struct XwmDndSource {
     xwm: XwmId,
     conn: Weak<RustConnection>,
     atoms: Atoms,
+    root: X11Window,
 
     target: OwnedX11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
-    pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
+    pending_transfers: Arc<Mutex<PendingTransfers>>,
+}
+
+impl XwmDndSource {
+    /// Tells the source when the target has another opinion than before. It hears of the same one with its next step.
+    fn target_says(&self, say: impl FnOnce(&mut XwmSourceState)) {
+        let mut state = self.state.lock().unwrap();
+        say(&mut state);
+        if state.told.is_none_or(|told| told == state.answer()) {
+            return;
+        }
+        if let Some(conn) = self.conn.upgrade() {
+            if let Err(err) = state.send_status(&conn, &self.atoms, *self.target) {
+                warn!("Failed to send XdndStatus: {:?}", err);
+            }
+        }
+    }
+
+    fn ends(&self, is_taken: bool) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.wayland, WlState::Cancelled | WlState::Finished) {
+            return;
+        }
+        state.waiting.clear();
+        state.wayland = if is_taken {
+            WlState::Finished
+        } else {
+            WlState::Cancelled
+        };
+        let Some(conn) = self.conn.upgrade() else {
+            return;
+        };
+        let told = if state.x11 == X11State::Dropped {
+            state.send_finished(&conn, &self.atoms, *self.target, is_taken)
+        } else if !is_taken {
+            state
+                .send_status(&conn, &self.atoms, *self.target)
+                .map_err(Into::into)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = told {
+            warn!("Failed to tell the source of the end of its drag: {:?}", err);
+        }
+    }
 }
 
 impl Drop for XwmDndSource {
     fn drop(&mut self) {
+        self.ends(false);
         if let Some(conn) = self.conn.upgrade() {
-            let mut state = self.state.lock().unwrap();
-            state.wayland = WlState::Finished;
-            if state.mapped {
+            if self.state.lock().unwrap().mapped {
                 let _ = conn.unmap_window(*self.target);
                 let _ = conn.flush();
             }
@@ -747,8 +800,11 @@ impl Drop for XwmDndSource {
 impl IsAlive for XwmDndSource {
     fn alive(&self) -> bool {
         let state = self.state.lock().unwrap();
-        !matches!(&state.wayland, &WlState::Cancelled)
-            || (matches!(&state.wayland, &WlState::Finished) && state.x11 != X11State::Finished)
+        match state.wayland {
+            WlState::Cancelled => false,
+            WlState::Finished => true,
+            WlState::Active | WlState::Dropped => state.x11 != X11State::Finished,
+        }
     }
 }
 
@@ -757,8 +813,12 @@ impl Source for XwmDndSource {
         Some(self.state.lock().unwrap().metadata.clone())
     }
 
+    fn accepted(&self, mime_type: Option<String>) {
+        self.target_says(|state| state.accepts = mime_type.is_some());
+    }
+
     fn choose_action(&self, action: DndAction) {
-        self.state.lock().unwrap().active_action = action;
+        self.target_says(|state| state.active_action = action);
     }
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
@@ -771,94 +831,43 @@ impl Source for XwmDndSource {
             warn!(?err, "Failed to restrict file descriptor");
         }
 
-        if let Some(conn) = self.conn.upgrade() {
-            trace!("XDND Transfer from xwayland -> wayland");
-
-            if let Some(timestamp) = state.last_timestamp {
-                let Ok(Some(atom)) = atom_from_mime(mime_type, &conn, &self.atoms) else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-                    return;
-                };
-
-                self.pending_transfers
-                    .lock()
-                    .unwrap()
-                    .insert(*self.target, (self.target.clone(), fd));
-
-                if let Err(err) = conn.convert_selection(
-                    *self.target,
-                    self.atoms.XdndSelection,
-                    atom,
-                    self.atoms._WL_SELECTION,
-                    timestamp,
-                ) {
-                    warn!("Failed to request selection for Dnd drop: {:?}", err);
-                    self.pending_transfers.lock().unwrap().remove(&self.target);
-                    return;
-                }
-            } else {
-                state.wayland = WlState::GotFd(mime_type.to_string(), fd);
+        trace!("XDND Transfer from xwayland -> wayland");
+        if state.wayland == WlState::Dropped && state.x11 == X11State::Active {
+            if state.waiting.len() < MAX_TRANSFERS {
+                state.waiting.push((mime_type.to_string(), fd));
             }
-
-            let _ = conn.flush();
+            return;
+        }
+        let Some(conn) = self.conn.upgrade() else {
+            return;
+        };
+        let time = state.last_timestamp.unwrap_or(CURRENT_TIME);
+        if let Err(err) = ask_for_data(
+            &conn,
+            &self.atoms,
+            self.root,
+            &self.pending_transfers,
+            mime_type,
+            fd,
+            time,
+        ) {
+            warn!("Failed to request selection for Dnd drop: {:?}", err);
         }
     }
 
     fn drop_performed(&self) {
-        self.state.lock().unwrap().wayland = WlState::Dropped;
+        let mut state = self.state.lock().unwrap();
+        if state.wayland == WlState::Active {
+            state.wayland = WlState::Dropped;
+        }
     }
 
     fn cancel(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.wayland = WlState::Cancelled;
-
-        if state.x11 == X11State::Dropped {
-            if let (Some(conn), Some(source)) = (self.conn.upgrade(), state.source) {
-                trace!("XDND cancelled, but already dropped, sending XDNDFinished");
-
-                let data = [*self.target, 0, 0, 0, 0];
-                if let Err(err) = conn.send_event(
-                    false,
-                    source,
-                    EventMask::NO_EVENT,
-                    ClientMessageEvent::new(32, source, self.atoms.XdndFinished, data),
-                ) {
-                    warn!("Failed to send XdndFinished: {:?}", err);
-                }
-                let _ = conn.flush();
-            }
-            state.x11 = X11State::Finished;
-        }
+        self.ends(false);
     }
 
     fn finished(&self) {
-        let mut state = self.state.lock().unwrap();
-
-        if state.x11 == X11State::Dropped {
-            if let (Some(conn), Some(source)) = (self.conn.upgrade(), state.source) {
-                trace!("XDND done, sending XDNDFinished");
-
-                let data = [
-                    *self.target,
-                    (1 << 0),
-                    state.active_action.to_x(&self.atoms),
-                    0,
-                    0,
-                ];
-                if let Err(err) = conn.send_event(
-                    false,
-                    source,
-                    EventMask::NO_EVENT,
-                    ClientMessageEvent::new(32, source, self.atoms.XdndFinished, data),
-                ) {
-                    warn!("Failed to send XdndFinished: {:?}", err);
-                }
-                let _ = conn.flush();
-            }
-            state.x11 = X11State::Finished;
-        }
-
-        state.wayland = WlState::Finished;
+        self.ends(true);
     }
 
     fn is_client_local(&self, target: &dyn Any) -> bool {
@@ -868,24 +877,94 @@ impl Source for XwmDndSource {
 
 #[derive(Debug)]
 struct XwmOfferState {
+    conn: Weak<RustConnection>,
+    atoms: Atoms,
+    /// The window that the target knows as the source.
+    source: X11Window,
     target: X11Window,
     proxy: Option<X11Window>,
+    version: u32,
 
-    preferred_action: DndAction,
     supported_actions: SmallVec<[DndAction; 3]>,
+    /// What the target is asked to do, and what it would do.
+    wish: DndAction,
+    action: DndAction,
 
+    /// Where the pointer is for X11. The target is told of it when it has answered to the place before.
+    pos: (i32, i32),
     pos_pending: bool,
-    last_pos: Point<f64, Logical>,
-    pos_cached: Option<Point<f64, Logical>>,
+    pos_waits: bool,
 
+    /// The target has said whether it takes anything.
+    answered: bool,
     client_accepts: bool,
     active: bool,
     dropped: bool,
+    /// The target knows of the drop.
+    sent_drop: bool,
+}
+
+impl XwmOfferState {
+    fn send(&self, type_: Atom, data: [u32; 5]) {
+        let Some(conn) = self.conn.upgrade() else {
+            return;
+        };
+        trace!("Sending XDND message {}: {:?}", type_, data);
+        let message = ClientMessageEvent::new(32, self.target, type_, data);
+        let to = self.proxy.unwrap_or(self.target);
+        let sent = conn
+            .send_event(false, to, EventMask::NO_EVENT, message)
+            .map(|_| ())
+            .and_then(|()| conn.flush());
+        if let Err(err) = sent {
+            warn!("Failed to send an XDND message: {:?}", err);
+        }
+    }
+
+    /// Tells the target where the pointer is, or has that wait for its answer.
+    fn send_position(&mut self) {
+        self.pos_waits = self.pos_pending;
+        if self.pos_pending {
+            return;
+        }
+        self.pos_pending = true;
+        let [x, y] = [self.pos.0, self.pos.1].map(|at| at.clamp(0, u16::MAX.into()) as u32);
+        let wish = self.wish.to_x(&self.atoms);
+        self.send(
+            self.atoms.XdndPosition,
+            [self.source, 0, (x << 16) | y, CURRENT_TIME, wish],
+        );
+    }
+
+    /// Has the target take it. False when it does not want it after all.
+    fn send_drop(&mut self) -> bool {
+        if self.action == DndAction::None {
+            self.send(self.atoms.XdndLeave, [self.source, 0, 0, 0, 0]);
+            return false;
+        }
+        self.sent_drop = true;
+        self.send(self.atoms.XdndDrop, [self.source, 0, CURRENT_TIME, 0, 0]);
+        true
+    }
 }
 
 pub struct XwmActiveOffer {
     state: Arc<Mutex<XwmOfferState>>,
     source: Arc<dyn Source>,
+}
+
+impl XwmActiveOffer {
+    /// The target says nothing any more. Before the drop the source goes on.
+    fn end(&self) {
+        let dropped = {
+            let mut state = self.state.lock().unwrap();
+            state.active = false;
+            state.dropped
+        };
+        if dropped {
+            self.source.cancel();
+        }
+    }
 }
 
 impl fmt::Debug for XwmActiveOffer {
@@ -901,6 +980,41 @@ impl fmt::Debug for XwmActiveOffer {
 pub struct XwmOfferData<S: Source> {
     state: Arc<Mutex<XwmOfferState>>,
     source: Arc<S>,
+}
+
+impl<S: Source> XwmOfferData<S> {
+    /// Whether the target has said yet that it takes something, or that it takes nothing
+    pub fn is_answered(&self) -> bool {
+        self.state.lock().unwrap().answered
+    }
+
+    /// What the target would do
+    pub fn action(&self) -> DndAction {
+        self.state.lock().unwrap().action
+    }
+
+    /// Asks the target for another action of those that the source can do. It is asked for a copy at first.
+    pub fn choose_action(&self, action: DndAction) {
+        let mut state = self.state.lock().unwrap();
+        if state.active && !state.dropped && state.wish != action && state.supported_actions.contains(&action)
+        {
+            state.wish = action;
+            state.send_position();
+        }
+    }
+
+    /// Ends the offer for a target that has not finished it since the drop, and cancels the source
+    pub fn give_up(&self) {
+        let ends = {
+            let mut state = self.state.lock().unwrap();
+            let ends = state.active && state.dropped;
+            state.active &= !ends;
+            ends
+        };
+        if ends {
+            self.source.cancel();
+        }
+    }
 }
 
 fn get_proxy_window(
@@ -957,7 +1071,6 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                         .inspect_err(|err| warn!("Unable to unmap proxy dnd window: {}", err))
                         .ok()?;
                     let _ = xwm.conn.flush();
-                    drag_state.last_timestamp = None;
                     drag_state.mapped = false;
                 }
             }
@@ -1037,25 +1150,35 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                 .inspect_err(|err| warn!("Failed to send DND_ENTER event: {:?}", err))
                 .ok()?;
 
+            // The target of the drop before has not said that it is done.
+            if let Some(before) = xwm.dnd.active_offer.take() {
+                before.end();
+            }
+            let wish = [DndAction::Copy]
+                .into_iter()
+                .chain(metadata.dnd_actions.iter().copied());
+            let wish = wish
+                .into_iter()
+                .find(|action| metadata.dnd_actions.contains(action));
             let mut offer = XwmOfferData {
                 state: Arc::new(Mutex::new(XwmOfferState {
+                    conn: Arc::downgrade(&xwm.conn),
+                    atoms: xwm.atoms,
+                    source: *xwm.dnd.selection.window,
                     target: self.window_id(),
                     proxy,
-
-                    preferred_action: if metadata.dnd_actions.contains(&DndAction::Copy) {
-                        DndAction::Copy
-                    } else {
-                        DndAction::None
-                    },
+                    version,
                     supported_actions: metadata.dnd_actions,
-
-                    last_pos: location,
+                    wish: wish.unwrap_or_default(),
+                    action: DndAction::None,
+                    pos: (0, 0),
                     pos_pending: false,
-                    pos_cached: None,
-
+                    pos_waits: false,
+                    answered: false,
                     client_accepts: false,
                     active: true,
                     dropped: false,
+                    sent_drop: false,
                 })),
                 source,
             };
@@ -1078,44 +1201,17 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         _time: InputTime,
     ) {
         let Some(offer) = offer else { return };
-        let mut state = offer.state.lock().unwrap();
-        if state.dropped {
-            return;
-        }
-
-        let preferred = {
-            if state.pos_pending {
-                state.pos_cached = Some(location);
-                return;
-            }
-            state.pos_pending = true;
-            state.preferred_action
-        };
-
         let Some(xwm_id) = self.xwm_id().filter(|id| id.is_alive()) else {
             return;
         };
-        let xwm = data.xwm_state(xwm_id);
-        let location = (self.last_configure().loc + location.to_i32_round())
-            .to_client_precise_round::<_, i32>(xwm.client_scale.load(Ordering::Acquire));
-
-        let data = [
-            *xwm.dnd.selection.window,
-            0,
-            ((location.x << 16) | location.y) as u32,
-            CURRENT_TIME,
-            preferred.to_x(&xwm.atoms),
-        ];
-
-        if let Err(err) = xwm.conn.send_event(
-            false,
-            state.proxy.unwrap_or(self.window_id()),
-            EventMask::NO_EVENT,
-            ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndPosition, data),
-        ) {
-            warn!("Failed to send DND_POSITION event: {:?}", err);
+        let scale = data.xwm_state(xwm_id).client_scale.load(Ordering::Acquire);
+        let location =
+            (self.last_configure().loc + location.to_i32_round()).to_client_precise_round::<_, i32>(scale);
+        let mut state = offer.state.lock().unwrap();
+        if !state.dropped {
+            state.pos = (location.x, location.y);
+            state.send_position();
         }
-        let _ = xwm.conn.flush();
     }
 
     fn leave<S: Source>(&self, data: &mut D, offer: Option<&mut XwmOfferData<S>>, _seat: &Seat<D>) {
@@ -1150,66 +1246,36 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             return;
         };
 
-        let state = offer.state.lock().unwrap();
+        let mut state = offer.state.lock().unwrap();
         if !state.dropped {
-            let xwm = data.xwm_state(xwm_id);
-            let data = [*xwm.dnd.selection.window, 0, 0, 0, 0];
-            trace!("Sending XdndLeave: {:?}", data);
-
-            if let Err(err) = xwm.conn.send_event(
-                false,
-                state.proxy.unwrap_or(self.window_id()),
-                EventMask::NO_EVENT,
-                ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndLeave, data),
-            ) {
-                warn!("Failed to send DND_LEAVE event: {:?}", err);
-            }
-            let _ = xwm.conn.flush();
-
-            xwm.dnd.active_offer = None;
+            state.active = false;
+            state.send(state.atoms.XdndLeave, [state.source, 0, 0, 0, 0]);
+            data.xwm_state(xwm_id).dnd.active_offer = None;
         }
     }
 
     fn drop<S: Source>(&self, data: &mut D, offer: Option<&mut XwmOfferData<S>>, _seat: &Seat<D>) {
-        let Some(xwm_id) = self.xwm_id().filter(|id| id.is_alive()) else {
+        // An X client that drops on an X11 window tells that itself.
+        let Some((xwm_id, offer)) = self.xwm_id().filter(|id| id.is_alive()).zip(offer) else {
             return;
         };
-        let xwm = data.xwm_state(xwm_id);
-
-        let Some(offer) = offer else {
-            // the x11 source was presumably dropped on an x11 window, so we are done here.
-            if let Some(active_drag) = xwm.dnd.active_drag.take() {
-                active_drag.state.lock().unwrap().x11 = X11State::Finished;
-                xwm.dnd.xdnd_active.store(false, Ordering::Release);
-            }
-            return;
+        let refused = {
+            let mut state = offer.state.lock().unwrap();
+            state.dropped = true;
+            !state.pos_pending && !state.send_drop()
         };
-
-        let mut state = offer.state.lock().unwrap();
-        state.dropped = true;
-        if state.pos_pending {
-            return;
+        if refused {
+            offer.source.cancel();
+            data.xwm_state(xwm_id).dnd.active_offer = None;
         }
-
-        offer.source.drop_performed();
-
-        let data = [*xwm.dnd.selection.window, 0, CURRENT_TIME, 0, 0];
-        trace!("Sending XdndDrop: {:?}", data);
-        if let Err(err) = xwm.conn.send_event(
-            false,
-            state.proxy.unwrap_or(self.window_id()),
-            EventMask::NO_EVENT,
-            ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndDrop, data),
-        ) {
-            warn!("Failed to send DND_DROP event: {:?}", err);
-        }
-        let _ = xwm.conn.flush();
     }
 }
 
 impl<S: Source> OfferData for XwmOfferData<S> {
     fn disable(&self) {
-        self.state.lock().unwrap().active = false;
+        let mut state = self.state.lock().unwrap();
+        // One that was dropped has its end to come.
+        state.active &= state.dropped;
     }
 
     fn drop(&self) {
@@ -1218,6 +1284,6 @@ impl<S: Source> OfferData for XwmOfferData<S> {
 
     fn validated(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state.active && state.preferred_action != DndAction::None && state.client_accepts
+        state.active && state.action != DndAction::None
     }
 }

@@ -198,7 +198,7 @@ use settings::{NameError, Value, XSettings};
 mod selection;
 mod surface;
 use self::dnd::XWmDnd;
-pub use self::dnd::XwmOfferData;
+pub use self::dnd::{XwmDndSource, XwmOfferData};
 use self::selection::*;
 pub use self::surface::*;
 
@@ -594,6 +594,15 @@ pub trait XwmHandler {
     /// be read any more.
     fn selection_taken(&mut self, xwm: XwmId, selection: SelectionTarget) {
         let _ = (xwm, selection);
+    }
+
+    /// An X client has begun a drag
+    ///
+    /// Gives the source back to have it dragged by the grab of the pointer or the finger that is down. `None` means
+    /// that it was taken. Whoever takes it leaves the client the pointer, see [`XwmDndSource`].
+    fn xdnd_requested(&mut self, xwm: XwmId, source: XwmDndSource) -> Option<XwmDndSource> {
+        let _ = xwm;
+        Some(source)
     }
 
     /// A proviously set selection of an X client got cleared
@@ -1413,6 +1422,7 @@ impl X11Wm {
         self.clipboard.end_transfers(handle);
         self.primary.end_transfers(handle);
         self.dnd.selection.end_transfers(handle);
+        self.dnd.end();
     }
 
     /// Request to transfer the active `selection` for the provided `mime_type` to the provided file descriptor.
@@ -1432,7 +1442,7 @@ impl X11Wm {
             ?mime_type,
             "Send request from XWayland",
         );
-        selection.make_room_for_pending();
+        selection::make_room(&mut selection.pending_transfers.lock().unwrap());
 
         let atom = atom_from_mime(&mime_type, &self.conn, &self.atoms)?
             .ok_or(SelectionError::UnableToDetermineAtom)?;
@@ -2943,11 +2953,7 @@ where
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndStatus => {
-                    let window_id = msg.data.as_data32()[0];
-                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == window_id) {
-                        xwm.dnd
-                            .handle_status(surface, msg.data, &xwm.atoms, xwm.client_scale.clone());
-                    }
+                    xwm.dnd.handle_status(msg.data);
                 }
                 x if x == xwm.atoms.XdndFinished => {
                     xwm.dnd.handle_finished(msg.data);

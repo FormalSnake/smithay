@@ -41,6 +41,19 @@ const PART: u32 = 64 * 1024;
 /// the other side never goes on with lasts as long as its window.
 pub const MAX_TRANSFERS: usize = 64;
 
+/// Requests to X clients that they have not answered, by the window for the answer.
+pub type PendingTransfers = HashMap<X11Window, (OwnedX11Window, OwnedFd)>;
+
+/// Ends the oldest request when there are as many as there can be. The numbers of the windows go up.
+pub fn make_room(pending: &mut PendingTransfers) {
+    if pending.len() >= MAX_TRANSFERS {
+        if let Some(oldest) = pending.keys().min().copied() {
+            warn!("Too many requests to X clients, ending the oldest");
+            pending.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct XWmSelection {
     pub atom: Atom,
@@ -58,7 +71,7 @@ pub struct XWmSelection {
     pub claims: u32,
     pub gone: bool,
 
-    pub pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
+    pub pending_transfers: Arc<Mutex<PendingTransfers>>,
     pub incoming: HashMap<X11Window, IncomingTransfer>,
     pub outgoing: HashMap<X11Window, OutgoingTransfer>,
 }
@@ -350,20 +363,7 @@ impl XWmSelection {
             .for_each(|(_, transfer)| transfer.destroy(handle));
     }
 
-    /// Ends the oldest request that no X client has answered, if there are too many.
-    ///
-    /// The numbers of the windows go up.
-    pub fn make_room_for_pending(&self) {
-        let mut pending = self.pending_transfers.lock().unwrap();
-        if pending.len() >= MAX_TRANSFERS {
-            if let Some(oldest) = pending.keys().min().copied() {
-                warn!("Too many requests to X clients, ending the oldest");
-                pending.remove(&oldest);
-            }
-        }
-    }
-
-    /// The same for transfers from X clients.
+    /// Ends the oldest transfer from X clients when there are as many as there can be. The numbers of the windows go up.
     pub fn make_room_for_incoming<D>(&mut self, handle: &LoopHandle<'_, D>) {
         if self.incoming.len() >= MAX_TRANSFERS {
             let oldest = self.incoming.keys().min().copied();
