@@ -3055,6 +3055,8 @@ fn mime_from_atom(
 
 /// The most atoms whose names are asked for. More of them than this do not fit into a source.
 const MAX_MIME_ATOMS: usize = 1024;
+/// How long the name of one can be.
+const MAX_MIME_NAME: usize = 1024;
 
 /// How many names are asked for in one go. Any client can make names of 64 KiB.
 const MIME_ATOMS_AT_ONCE: usize = 256;
@@ -3084,8 +3086,10 @@ fn mimes_from_atoms(
                     .and_then(|reply| String::from_utf8(reply.name).ok()),
                 Err(known) => Some(known.to_string()),
             };
-            // The Wayland protocol has no way to send a string with a NUL in it.
-            if let Some(name) = name.filter(|name| !name.contains('\0')) {
+            // The Wayland protocol has no way to send a string with a NUL in it, and many clients end when
+            // they are sent a message of more than 4096 bytes.
+            let fits = |name: &String| (1..=MAX_MIME_NAME).contains(&name.len()) && !name.contains('\0');
+            if let Some(name) = name.filter(fits) {
                 add_mime_type(&mut mime_types, name);
             }
         }
