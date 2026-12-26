@@ -40,10 +40,12 @@ use crate::{
         pointer::Focus,
     },
     utils::{IsAlive, Logical, Point, Serial},
-    wayland::selection::bound_mime_types,
     xwayland::{
         X11Surface, XwmHandler,
-        xwm::{Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom, selection::XWmSelection},
+        xwm::{
+            Atoms, OwnedX11Window, XwmId, atom_from_mime, atoms_from_mimes, mimes_from_atoms,
+            selection::XWmSelection,
+        },
     },
 };
 
@@ -432,11 +434,11 @@ impl XWmDnd {
 
             // get types
             let mimes = if (data[1] & 1) == 0 {
-                (2..5)
-                    .flat_map(|i| {
-                        mime_from_atom(data[i], &self.selection.conn, &self.selection.atoms).transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+                mimes_from_atoms(
+                    data[2..5].iter().copied(),
+                    &self.selection.conn,
+                    &self.selection.atoms,
+                )?
             } else {
                 let reply = self
                     .selection
@@ -454,15 +456,11 @@ impl XWmDnd {
                     return Ok(());
                 };
 
-                values
-                    .flat_map(|atom| {
-                        mime_from_atom(atom, &self.selection.conn, &self.selection.atoms).transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+                mimes_from_atoms(values, &self.selection.conn, &self.selection.atoms)?
             };
 
             drag_state.x11 = X11State::Active;
-            drag_state.metadata.mime_types = bound_mime_types(mimes);
+            drag_state.metadata.mime_types = mimes;
             drag_state.version = version;
         }
 
@@ -993,11 +991,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             let version = client_ver.min(DND_VERSION);
 
             let metadata = source.metadata()?;
-            let mime_types = metadata
-                .mime_types
-                .iter()
-                .filter_map(|mime| atom_from_mime(mime, &xwm.conn, &xwm.atoms).transpose())
-                .collect::<Result<Vec<_>, _>>()
+            let mime_types = atoms_from_mimes(&metadata.mime_types, &xwm.conn, &xwm.atoms)
                 .inspect_err(|err| warn!("Failed to convert mime types: {:?}", err))
                 .ok()?;
 

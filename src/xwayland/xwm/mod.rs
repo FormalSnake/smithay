@@ -141,7 +141,7 @@ use crate::{
     output::Output,
     utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
     wayland::{
-        selection::{SelectionTarget, bound_mime_types},
+        selection::{SelectionTarget, add_mime_type},
         xwayland_shell::{self, XWaylandShellHandler},
     },
 };
@@ -1408,6 +1408,10 @@ impl X11Wm {
             ?mime_type,
             "Send request from XWayland",
         );
+        if !selection.make_room() {
+            warn!("Too many transfers from X clients, leaving one out");
+            return Ok(());
+        }
 
         let atom = atom_from_mime(&mime_type, &self.conn, &self.atoms)?
             .ok_or(SelectionError::UnableToDetermineAtom)?;
@@ -2089,16 +2093,12 @@ where
                     {
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
-                                let mime_types = values
-                                    .filter_map(|val| match val {
-                                        val if val == xwm.atoms.TARGETS || val == xwm.atoms.TIMESTAMP => None,
-                                        val => mime_from_atom(val, &conn, &xwm.atoms).transpose(),
-                                    })
-                                    .collect::<Result<Vec<String>, _>>()?;
+                                let atoms = values
+                                    .filter(|val| *val != xwm.atoms.TARGETS && *val != xwm.atoms.TIMESTAMP);
+                                let mime_types = mimes_from_atoms(atoms, &conn, &xwm.atoms)?;
 
                                 if let Some(selection) = selection.type_() {
                                     drop(_guard);
-                                    let mime_types = bound_mime_types(mime_types);
                                     XwmHandler::new_selection(state, xwm_id, selection, mime_types);
                                 }
                             }
@@ -2202,10 +2202,17 @@ where
                             xwm.atoms._WL_SELECTION,
                             AtomEnum::ANY,
                             0,
-                            0x1fffffff,
+                            MAX_PROPERTY,
                         )?
                         .reply_unchecked()?
                     {
+                        if prop.bytes_after > 0 {
+                            warn!("Selection does not fit into a property, aborting transfer");
+                            if let Some(transfer) = selection.incoming.remove(&n.requestor) {
+                                transfer.destroy(loop_handle);
+                            }
+                            return Ok(());
+                        }
                         let type_ = prop.type_;
                         if type_ == xwm.atoms.INCR {
                             transfer.incr = true;
@@ -2278,16 +2285,8 @@ where
                             return Ok(());
                         }
 
-                        let targets = [xwm.atoms.TARGETS, xwm.atoms.TIMESTAMP]
-                            .iter()
-                            .copied()
-                            .chain(
-                                selection
-                                    .mime_types
-                                    .iter()
-                                    .filter_map(|mime| atom_from_mime(mime, &conn, &xwm.atoms).ok()?),
-                            )
-                            .collect::<Vec<u32>>();
+                        let mut targets = vec![xwm.atoms.TARGETS, xwm.atoms.TIMESTAMP];
+                        targets.extend(atoms_from_mimes(&selection.mime_types, &conn, &xwm.atoms)?);
                         trace!(requstor = n.requestor, ?targets, "Sending TARGETS");
                         conn.change_property32(
                             PropMode::REPLACE,
@@ -2329,10 +2328,30 @@ where
                             return Ok(());
                         }
 
-                        let (recv_fd, send_fd) = rustix::pipe::pipe_with(
-                            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-                        )
-                        .map_err(|err| ConnectionError::IoError(std::io::Error::from(err)))?;
+                        if selection.outgoing.len() >= MAX_TRANSFERS
+                            && !selection.outgoing.contains_key(&n.requestor)
+                        {
+                            warn!("Too many transfers to X clients, refusing one");
+                            send_selection_notify_resp(&conn, &n, false)?;
+                            return Ok(());
+                        }
+
+                        // Only the children of the root window are watched from the start.
+                        if !xwm.windows.iter().any(|x| x.window_id() == n.requestor) {
+                            conn.change_window_attributes(
+                                n.requestor,
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+                            )?;
+                        }
+
+                        let (recv_fd, send_fd) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+                            .and_then(|(recv_fd, send_fd)| {
+                                // Not the other end, which many clients write to as if it was blocking.
+                                rustix::fs::fcntl_setfl(&recv_fd, OFlags::NONBLOCK)?;
+                                Ok((recv_fd, send_fd))
+                            })
+                            .map_err(|err| ConnectionError::IoError(std::io::Error::from(err)))?;
 
                         // It seems that if we ever try to reply to a selection request after
                         // another has been sent by the same requestor, the requestor never reads
@@ -2380,6 +2399,9 @@ where
                                                 Ok(OutgoingAction::WaitForReadable) => {
                                                     return Ok(PostAction::Continue);
                                                 } // transfer ongoing
+                                                Ok(OutgoingAction::WaitForDelete) => {
+                                                    return Ok(PostAction::Disable);
+                                                }
                                                 Ok(OutgoingAction::Done) => {
                                                     let _ = transfer.token.take();
                                                     selection.outgoing.remove(&requestor);
@@ -2424,6 +2446,7 @@ where
                             source_data: Vec::new(),
                             request: n,
                             property_set: false,
+                            paused: false,
                             flush_property_on_delete: false,
                             sent_finished: false,
                         };
@@ -2457,18 +2480,24 @@ where
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
+                        // It is deleted once its data is written, which asks for the next part.
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
                                 0,
-                                0x1fffffff,
+                                MAX_PROPERTY,
                             )?
                             .reply_unchecked()?
                         {
-                            if prop.value_len == 0 {
+                            if prop.bytes_after > 0 || !transfer.source_data.is_empty() {
+                                warn!(
+                                    "Selection owner does not wait for its parts to be read, aborting transfer"
+                                );
+                                selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
+                            } else if prop.value_len == 0 {
                                 debug!(?transfer, "Incr Transfer complete!");
                                 if transfer.source_data.is_empty() {
                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
@@ -2526,6 +2555,12 @@ where
                         let len = transfer.flush_data()?;
                         let requestor = transfer.request.requestor;
                         trace!(requestor, len, "Send data chunk");
+
+                        if std::mem::take(&mut transfer.paused) {
+                            if let Some(token) = transfer.token.as_ref() {
+                                let _ = loop_handle.enable(token);
+                            }
+                        }
 
                         if transfer.token.is_none() {
                             if len > 0 || !transfer.sent_finished {
@@ -3012,6 +3047,70 @@ fn mime_from_atom(
             .reply_unchecked()?
             .and_then(|reply| String::from_utf8(reply.name).ok()),
     })
+}
+
+/// The most atoms whose names are asked for. More of them than this do not fit into a source.
+const MAX_MIME_ATOMS: usize = 1024;
+
+/// How many names are asked for in one go. Any client can make names of 64 KiB.
+const MIME_ATOMS_AT_ONCE: usize = 256;
+
+/// The mime types of a list that a client made, as many as a source has room for. All requests of a
+/// batch are sent before the first reply is waited for.
+fn mimes_from_atoms(
+    list: impl Iterator<Item = u32>,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Vec<String>, ConnectionError> {
+    let list = list.take(MAX_MIME_ATOMS).collect::<Vec<_>>();
+    let mut mime_types = Vec::new();
+    for batch in list.chunks(MIME_ATOMS_AT_ONCE) {
+        let names = batch
+            .iter()
+            .map(|atom| match *atom {
+                x if x == atoms.TEXT => Ok(Err("text/plain")),
+                x if x == atoms.UTF8_STRING => Ok(Err("text/plain;charset=utf-8")),
+                x => conn.get_atom_name(x).map(Ok),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in names {
+            let name = match name {
+                Ok(cookie) => cookie
+                    .reply_unchecked()?
+                    .and_then(|reply| String::from_utf8(reply.name).ok()),
+                Err(known) => Some(known.to_string()),
+            };
+            // The Wayland protocol has no way to send a string with a NUL in it.
+            if let Some(name) = name.filter(|name| !name.contains('\0')) {
+                add_mime_type(&mut mime_types, name);
+            }
+        }
+    }
+    Ok(mime_types)
+}
+
+/// The atoms of mime types, which are bounded already where a client named them.
+fn atoms_from_mimes(
+    mime_types: &[String],
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Vec<u32>, ConnectionError> {
+    let cookies = mime_types
+        .iter()
+        .map(|mime| match mime.as_str() {
+            "text/plain" => Ok(Err(atoms.TEXT)),
+            "text/plain;charset=utf-8" => Ok(Err(atoms.UTF8_STRING)),
+            mime => conn.intern_atom(false, mime.as_bytes()).map(Ok),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut list = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+        match cookie {
+            Ok(cookie) => list.extend(cookie.reply_unchecked()?.map(|reply| reply.atom)),
+            Err(known) => list.push(known),
+        }
+    }
+    Ok(list)
 }
 
 fn atom_from_mime(
