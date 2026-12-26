@@ -151,7 +151,7 @@ use rustix::fs::OFlags;
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     ops::Deref,
     os::unix::{
         io::{AsFd, OwnedFd},
@@ -1381,6 +1381,7 @@ impl X11Wm {
 
         if let Some(mime_types) = mime_types {
             selection.mime_types = mime_types;
+            selection.asked = None;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
         } else if selection.owner == *selection.window {
@@ -1388,8 +1389,18 @@ impl X11Wm {
             self.conn
                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
         }
+        self.conn.flush()?;
 
         Ok(())
+    }
+
+    /// Ends all transfers of selections, whose sources would stay in the event loop after this.
+    ///
+    /// Has to be called before the window manager is dropped.
+    pub fn end_transfers<D>(&mut self, handle: &LoopHandle<'_, D>) {
+        self.clipboard.end_transfers(handle);
+        self.primary.end_transfers(handle);
+        self.dnd.selection.end_transfers(handle);
     }
 
     /// Request to transfer the active `selection` for the provided `mime_type` to the provided file descriptor.
@@ -2046,6 +2057,7 @@ where
             };
 
             selection.owner = n.owner;
+            selection.asked = None;
             if selection.owner == *selection.window {
                 selection.timestamp = n.timestamp;
                 return Ok(());
@@ -2060,6 +2072,7 @@ where
             }
 
             // Actually query the new selection, which will give us a SelectionNotify event
+            selection.asked = Some(n.timestamp);
             conn.convert_selection(
                 *selection.window,
                 selection.atom,
@@ -2078,6 +2091,16 @@ where
 
             match n.target {
                 x if x == xwm.atoms.TARGETS => {
+                    // One that has lost the selection meanwhile can still answer.
+                    let is_answer = |asked| n.time == asked || n.time == x11rb::CURRENT_TIME;
+                    if n.requestor != *selection.window || !selection.asked.is_some_and(is_answer) {
+                        debug!(
+                            requestor = n.requestor,
+                            "Ignoring the types of an older selection"
+                        );
+                        return Ok(());
+                    }
+                    selection.asked = None;
                     if let Some(prop) = conn
                         .get_property(
                             true,
@@ -2162,12 +2185,10 @@ where
                                                     Ok(IncomingAction::WaitForWritable) => {
                                                         return Ok(PostAction::Continue);
                                                     }
-                                                    Ok(IncomingAction::WaitForProperty)
-                                                        if !transfer.incr_done =>
-                                                    {
+                                                    Ok(IncomingAction::WaitForProperty) => {
                                                         return Ok(PostAction::Disable);
                                                     }
-                                                    Ok(_) | Err(_) => {
+                                                    Ok(IncomingAction::Done) | Err(_) => {
                                                         selection
                                                             .incoming
                                                             .remove(&incoming_window)
@@ -2185,45 +2206,24 @@ where
                             .map_err(|err| err.error)?;
                         loop_handle.disable(&token)?;
 
-                        let transfer = IncomingTransfer {
-                            token: Some(token),
-                            window,
-                            incr: false,
-                            source_data: Vec::new(),
-                            incr_done: false,
-                        };
+                        let transfer = IncomingTransfer::new(token, window);
                         selection.make_room_for_incoming(loop_handle);
                         selection.incoming.insert(incoming_window, transfer);
                         selection.incoming.get_mut(&incoming_window).unwrap()
                     };
 
-                    if let Some(prop) = conn
-                        .get_property(
-                            true,
-                            *transfer.window,
-                            xwm.atoms._WL_SELECTION,
-                            AtomEnum::ANY,
-                            0,
-                            MAX_PROPERTY,
-                        )?
-                        .reply_unchecked()?
-                    {
-                        if prop.bytes_after > 0 {
-                            warn!("Selection does not fit into a property, aborting transfer");
+                    match transfer.read_part(&conn, &xwm.atoms)? {
+                        Some(type_) if type_ == xwm.atoms.INCR => {
+                            transfer.incr = true;
+                            transfer.next_property(&conn, &xwm.atoms)?;
+                        }
+                        Some(_) => {
+                            let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
+                        }
+                        None => {
                             if let Some(transfer) = selection.incoming.remove(&n.requestor) {
                                 transfer.destroy(loop_handle);
                             }
-                            return Ok(());
-                        }
-                        let type_ = prop.type_;
-                        if type_ == xwm.atoms.INCR {
-                            transfer.incr = true;
-                            return Ok(());
-                        } else if transfer.token.is_some() {
-                            transfer.read_selection_prop(prop);
-                            let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
-                        } else {
-                            selection.incoming.remove(&n.requestor);
                         }
                     }
                 }
@@ -2485,37 +2485,19 @@ where
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
                         // It is deleted once its data is written, which asks for the next part.
-                        if let Some(prop) = conn
-                            .get_property(
-                                false,
-                                *transfer.window,
-                                xwm.atoms._WL_SELECTION,
-                                AtomEnum::ANY,
-                                0,
-                                MAX_PROPERTY,
-                            )?
-                            .reply_unchecked()?
-                        {
-                            if prop.bytes_after > 0 || !transfer.source_data.is_empty() {
+                        let waited = transfer.is_idle();
+                        let is_there = waited && transfer.read_part(&conn, &xwm.atoms)?.is_some();
+                        if is_there && !transfer.is_idle() {
+                            let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
+                        } else {
+                            if waited {
+                                debug!(?transfer, "Incr Transfer complete!");
+                            } else {
                                 warn!(
                                     "Selection owner does not wait for its parts to be read, aborting transfer"
                                 );
-                                selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
-                            } else if prop.value_len == 0 {
-                                debug!(?transfer, "Incr Transfer complete!");
-                                if transfer.source_data.is_empty() {
-                                    selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
-                                } else {
-                                    transfer.incr_done = true;
-                                }
-                            } else {
-                                transfer.read_selection_prop(prop);
-                                if let Some(token) = transfer.token.as_ref() {
-                                    let _ = loop_handle.enable(token);
-                                } else {
-                                    selection.incoming.remove(&n.window);
-                                }
                             }
+                            selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
                         }
                     }
                 }
@@ -3053,8 +3035,8 @@ fn mime_from_atom(
     })
 }
 
-/// The most atoms whose names are asked for. More of them than this do not fit into a source.
-const MAX_MIME_ATOMS: usize = 1024;
+/// The most atoms whose names are asked for.
+const MAX_MIME_ATOMS: usize = 4096;
 /// How long the name of one can be.
 const MAX_MIME_NAME: usize = 1024;
 
@@ -3068,7 +3050,11 @@ fn mimes_from_atoms(
     conn: &impl ConnectionExt,
     atoms: &Atoms,
 ) -> Result<Vec<String>, ConnectionError> {
-    let list = list.take(MAX_MIME_ATOMS).collect::<Vec<_>>();
+    let mut known = HashSet::new();
+    let list = list
+        .take(MAX_MIME_ATOMS)
+        .filter(|atom| known.insert(*atom))
+        .collect::<Vec<_>>();
     let mut mime_types = Vec::new();
     for batch in list.chunks(MIME_ATOMS_AT_ONCE) {
         let names = batch

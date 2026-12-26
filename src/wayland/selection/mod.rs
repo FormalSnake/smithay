@@ -32,7 +32,7 @@ pub trait SelectionHandler: Sized + SeatHandler {
     /// UserData attached to server-side selections.
     type SelectionUserData: Clone + Send + Sync + 'static;
 
-    /// A client has set the selection
+    /// A client has set the selection, or has taken it away, also by destroying its source
     #[allow(unused_variables)]
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {}
 

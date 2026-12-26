@@ -84,6 +84,7 @@ where
             .unwrap()
             .borrow_mut();
 
+        let mut gone = Vec::new();
         for target in [SelectionTarget::Primary, SelectionTarget::Clipboard] {
             let selection = match target {
                 SelectionTarget::Primary => seat_data.get_primary_selection(),
@@ -94,6 +95,7 @@ where
                 Some(OfferReplySource::Client(SelectionSourceProvider::ExtDataControl(set_source)))
                     if set_source == source =>
                 {
+                    gone.push(target);
                     match target {
                         SelectionTarget::Primary => {
                             seat_data.set_primary_selection::<D>(&self.display_handle, None)
@@ -105,6 +107,10 @@ where
                 }
                 _ => (),
             };
+        }
+        drop(seat_data);
+        for target in gone {
+            state.new_selection(target, None, seat.clone());
         }
     }
 }

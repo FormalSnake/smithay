@@ -1,22 +1,23 @@
 use std::{
     collections::HashMap,
     fmt,
+    io::IoSlice,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use calloop::{LoopHandle, RegistrationToken};
+use rustix::io::{Errno, ReadWriteFlags, pwritev2};
 use tracing::{debug, trace, warn};
 use x11rb::{
     connection::Connection as _,
-    errors::ReplyOrIdError,
+    errors::{ConnectionError, ReplyOrIdError},
     protocol::{
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, PropMode,
-            SELECTION_NOTIFY_EVENT, Screen, SelectionNotifyEvent, SelectionRequestEvent, Window as X11Window,
-            WindowClass,
+            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, SELECTION_NOTIFY_EVENT,
+            Screen, SelectionNotifyEvent, SelectionRequestEvent, Window as X11Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -32,9 +33,9 @@ use crate::{
 // and there is no way to query the maximum size, you just get a non-descriptive `Length` error...
 pub const INCR_CHUNK_SIZE: usize = 64 * 1024;
 
-/// How much of a property is read, in units of four bytes. A client can add to one without an end, and
-/// anything larger than a request has to come in parts.
-pub const MAX_PROPERTY: u32 = 4 * 1024 * 1024;
+/// How much of a property is read at a time, in units of four bytes. The rest stays in the X server until
+/// this has been written.
+const PART: u32 = 64 * 1024;
 
 /// How many transfers there can be at a time in each direction. Each has a file descriptor, and one that
 /// the other side never goes on with lasts as long as its window.
@@ -50,6 +51,8 @@ pub struct XWmSelection {
     pub owner: X11Window,
     pub mime_types: Vec<String>,
     pub timestamp: u32,
+    /// When the owner whose types were asked for took the selection, until it has answered.
+    pub asked: Option<u32>,
 
     pub pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
     pub incoming: HashMap<X11Window, IncomingTransfer>,
@@ -61,8 +64,12 @@ pub struct IncomingTransfer {
     pub window: OwnedX11Window,
 
     pub incr: bool,
-    pub source_data: Vec<u8>,
-    pub incr_done: bool,
+    /// What was read of the property, of which so many bytes are written.
+    source_data: Vec<u8>,
+    written: usize,
+    /// How much of the property was read, in units of four bytes, and whether there is more.
+    offset: u32,
+    more: bool,
 }
 
 impl fmt::Debug for IncomingTransfer {
@@ -71,26 +78,84 @@ impl fmt::Debug for IncomingTransfer {
             .field("token", &self.token)
             .field("window", &self.window)
             .field("incr", &self.incr)
-            .field("source_data", &self.source_data)
-            .field("incr_done", &self.incr_done)
+            .field("left", &(self.source_data.len() - self.written))
+            .field("offset", &self.offset)
+            .field("more", &self.more)
             .finish()
     }
 }
 
 impl IncomingTransfer {
-    pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
-        self.source_data.extend(&reply.value)
+    pub fn new(token: RegistrationToken, window: OwnedX11Window) -> Self {
+        Self {
+            token: Some(token),
+            window,
+            incr: false,
+            source_data: Vec::new(),
+            written: 0,
+            offset: 0,
+            more: false,
+        }
     }
 
-    pub fn write_selection(&mut self, fd: BorrowedFd<'_>) -> std::io::Result<bool> {
-        if self.source_data.is_empty() {
+    /// Whether everything that was read is written, and nothing of the property is left.
+    pub fn is_idle(&self) -> bool {
+        self.written == self.source_data.len() && !self.more
+    }
+
+    /// Reads the next part of the property. Returns its type, or none when there is no such part.
+    pub fn read_part(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &Atoms,
+    ) -> Result<Option<Atom>, ConnectionError> {
+        let part = conn
+            .get_property(
+                false,
+                *self.window,
+                atoms._WL_SELECTION,
+                AtomEnum::ANY,
+                self.offset,
+                PART,
+            )?
+            .reply_unchecked()?;
+        let Some(part) = part else {
+            return Ok(None);
+        };
+        self.offset += part.value.len() as u32 / 4;
+        self.more = part.bytes_after > 0;
+        self.source_data = part.value;
+        self.written = 0;
+        Ok(Some(part.type_))
+    }
+
+    /// Deletes the property, which asks for the next one of an incremental transfer.
+    pub fn next_property(&mut self, conn: &RustConnection, atoms: &Atoms) -> Result<(), ConnectionError> {
+        self.source_data = Vec::new();
+        self.written = 0;
+        self.offset = 0;
+        self.more = false;
+        conn.delete_property(*self.window, atoms._WL_SELECTION)?;
+        conn.flush()
+    }
+
+    /// Writes what there is room for. Returns whether that was all.
+    ///
+    /// The client has the same open pipe and can take `O_NONBLOCK` from it, so each write says that it must not
+    /// wait.
+    fn write_selection(&mut self, fd: BorrowedFd<'_>) -> rustix::io::Result<bool> {
+        let left = &self.source_data[self.written..];
+        if left.is_empty() {
             return Ok(true);
         }
-
-        let len = rustix::io::write(fd, &self.source_data)?;
-        self.source_data = self.source_data.split_off(len);
-
-        Ok(self.source_data.is_empty())
+        // This is `-1` of `pwritev2(2)`, for a file without an offset.
+        let here = u64::MAX;
+        match pwritev2(fd, &[IoSlice::new(left)], here, ReadWriteFlags::NOWAIT) {
+            Ok(len) => self.written += len,
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(self.written == self.source_data.len())
     }
 
     pub fn destroy<D>(mut self, handle: &LoopHandle<'_, D>) {
@@ -234,6 +299,7 @@ impl XWmSelection {
             owner: x11rb::NONE,
             mime_types: Vec::new(),
             timestamp: x11rb::CURRENT_TIME,
+            asked: None,
             pending_transfers: Arc::new(Mutex::new(HashMap::new())),
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
@@ -252,6 +318,15 @@ impl XWmSelection {
         } else {
             false
         }) || self.pending_transfers.lock().unwrap().remove(window).is_some()
+    }
+
+    pub fn end_transfers<D>(&mut self, handle: &LoopHandle<'_, D>) {
+        self.incoming
+            .drain()
+            .for_each(|(_, transfer)| transfer.destroy(handle));
+        self.outgoing
+            .drain()
+            .for_each(|(_, transfer)| transfer.destroy(handle));
     }
 
     /// Ends the oldest request that no X client has answered, if there are too many.
@@ -380,6 +455,9 @@ pub fn read_selection_callback(
                     "Send data chunk: {} bytes", len
                 );
             }
+            if transfer.sent_finished {
+                return Ok(OutgoingAction::Done);
+            }
             transfer.flush_property_on_delete = true;
             Ok(OutgoingAction::DoneReading)
         } else {
@@ -409,29 +487,23 @@ pub fn write_selection_callback(
     transfer: &mut IncomingTransfer,
 ) -> Result<IncomingAction, ReplyOrIdError> {
     match transfer.write_selection(fd) {
-        Ok(true) => {
-            if transfer.incr {
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                conn.flush()?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                debug!(?transfer, "Non-Incr Transfer complete!");
-                Ok(IncomingAction::Done)
-            }
+        Ok(false) => return Ok(IncomingAction::WaitForWritable),
+        Ok(true) if transfer.more => {
+            return Ok(match transfer.read_part(conn, atoms)? {
+                Some(_) => IncomingAction::WaitForWritable,
+                None => IncomingAction::Done,
+            });
         }
-        Ok(false) => Ok(IncomingAction::WaitForWritable),
-        Err(err) => {
-            warn!(?err, "Transfer errored");
-            transfer.source_data.clear();
-            if transfer.incr {
-                // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                conn.flush()?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                Ok(IncomingAction::Done)
-            }
-        }
+        Ok(true) => {}
+        // Even if it failed, an incremental transfer still has to be drained.
+        Err(err) => debug!(?err, "Transfer errored"),
+    }
+    if transfer.incr {
+        transfer.next_property(conn, atoms)?;
+        Ok(IncomingAction::WaitForProperty)
+    } else {
+        debug!(?transfer, "Non-Incr Transfer complete!");
+        Ok(IncomingAction::Done)
     }
 }
 

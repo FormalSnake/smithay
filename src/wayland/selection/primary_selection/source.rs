@@ -10,7 +10,8 @@ use crate::{
     wayland::{
         Dispatch2,
         selection::{
-            add_mime_type, offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider,
+            SelectionTarget, add_mime_type, offer::OfferReplySource, seat_data::SeatData,
+            source::SelectionSourceProvider,
         },
     },
 };
@@ -89,7 +90,9 @@ where
             Some(OfferReplySource::Client(SelectionSourceProvider::Primary(set_source)))
                 if set_source == source =>
             {
-                seat_data.set_primary_selection::<D>(&self.display_handle, None)
+                seat_data.set_primary_selection::<D>(&self.display_handle, None);
+                drop(seat_data);
+                state.new_selection(SelectionTarget::Primary, None, seat.clone());
             }
             _ => (),
         }

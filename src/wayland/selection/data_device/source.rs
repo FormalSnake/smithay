@@ -21,10 +21,10 @@ use crate::input::{
 };
 use crate::utils::{IsAlive, alive_tracker::AliveTracker};
 use crate::wayland::Dispatch2;
-use crate::wayland::selection::add_mime_type;
 use crate::wayland::selection::offer::OfferReplySource;
 use crate::wayland::selection::seat_data::SeatData;
 use crate::wayland::selection::source::SelectionSourceProvider;
+use crate::wayland::selection::{SelectionTarget, add_mime_type};
 
 use super::DataDeviceHandler;
 
@@ -104,7 +104,9 @@ where
             Some(OfferReplySource::Client(SelectionSourceProvider::DataDevice(set_source)))
                 if set_source == source =>
             {
-                seat_data.set_clipboard_selection::<D>(&self.display_handle, None)
+                seat_data.set_clipboard_selection::<D>(&self.display_handle, None);
+                drop(seat_data);
+                state.new_selection(SelectionTarget::Clipboard, None, seat.clone());
             }
             _ => (),
         }
