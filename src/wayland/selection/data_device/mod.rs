@@ -460,7 +460,6 @@ pub struct WlOfferData<S: Source> {
     state: Arc<Mutex<WlOfferState>>,
     source: Arc<S>,
     last_source_actions: SmallVec<[DndAction; 3]>,
-    #[allow(dead_code)]
     wl_offers: Vec<wl_data_offer::WlDataOffer>,
 }
 
@@ -474,6 +473,13 @@ impl<S: Source> WlOfferData<S> {
             return;
         }
         state.choose(handler, &self.wl_offers.iter().collect::<Vec<_>>(), &*self.source);
+    }
+
+    /// The objects that the client has of this offer, one for each of its data devices
+    ///
+    /// Protocols that add to a drag name one of them.
+    pub fn wl_offers(&self) -> &[wl_data_offer::WlDataOffer] {
+        &self.wl_offers
     }
 
     /// Whether the client can hear of the drag at all. One without a data device takes nothing.
