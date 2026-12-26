@@ -208,3 +208,47 @@ fn a_plane_shows_a_buffer_that_is_upside_down_the_right_way_round() {
         assert_eq!(shown, picture(), "{buffer:?}");
     }
 }
+
+#[test]
+fn the_pointer_is_turned_and_where_it_would_be_drawn() {
+    let (width, height) = (9, 7);
+    let (location, plane) = (Point::from((4, 3)), Size::<i32, Physical>::from((6, 4)));
+    for output in ALL {
+        let mut on_output = vec![vec![0; width]; height];
+        for (y, row) in picture().iter().enumerate() {
+            on_output[3 + y][4..7].copy_from_slice(row);
+        }
+        let render = output.invert();
+        let mut buffer = [0; 24];
+        let source = picture().concat();
+        assert!(copy_turned(
+            (&source, 3),
+            (3, 2).into(),
+            (&mut buffer, 6),
+            plane,
+            1,
+            render
+        ));
+        let too_large = plane.w.max(plane.h) + 1;
+        for size in [(too_large, 1), (1, too_large)] {
+            let source = [0; 64];
+            assert!(!copy_turned(
+                (&source, 8),
+                size.into(),
+                (&mut buffer, 6),
+                plane,
+                1,
+                render
+            ));
+        }
+        let size = Size::from((width as i32, height as i32));
+        let at = cursor_plane_location(location, plane, render, size);
+        let whole = turned(output, &on_output);
+        let mut shown = vec![vec![0; whole[0].len()]; whole.len()];
+        for (i, pixel) in buffer.iter().enumerate().filter(|(_, pixel)| **pixel != 0) {
+            let (x, y) = (at.x + i as i32 % 6, at.y + i as i32 / 6);
+            shown[y as usize][x as usize] = *pixel;
+        }
+        assert_eq!(shown, whole, "{output:?}");
+    }
+}

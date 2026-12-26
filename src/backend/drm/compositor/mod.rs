@@ -2624,8 +2624,7 @@ where
         let output_transform = output_transform.invert();
         let output_size = output_transform.transform_size(current_size);
         let plane_location_for = |plane_size: Size<i32, Physical>| {
-            output_transform.transform_point_in(location, &output_size)
-                - output_transform.transform_point_in(Point::default(), &plane_size)
+            cursor_plane_location(location, plane_size, output_transform, output_size)
         };
 
         let cursor_planes: SmallVec<[plane::Handle; 4]> =
@@ -3500,9 +3499,12 @@ where
 
         // this calculates the location of the cursor plane taking the simulated transform
         // into consideration
-        let cursor_plane_location = output_transform
-            .transform_point_in(element.location(scale), &output_geometry.size)
-            - output_transform.transform_point_in(Point::default(), &cursor_plane_size);
+        let cursor_plane_location = cursor_plane_location(
+            element.location(scale),
+            cursor_plane_size,
+            output_transform,
+            output_geometry.size,
+        );
 
         let previous_state = self
             .pending_frame
@@ -4554,6 +4556,49 @@ fn apply_output_transform(transform: Transform, output_transform: Transform) -> 
     }
 }
 
+/// Where a cursor plane of this size goes on the crtc, so that the upper left corner of the picture in it is at `location`
+/// on the output. The transform is the inverted one that everything is rendered with.
+fn cursor_plane_location(
+    location: Point<i32, Physical>,
+    plane_size: Size<i32, Physical>,
+    output_transform: Transform,
+    output_size: Size<i32, Physical>,
+) -> Point<i32, Physical> {
+    let on_output = Rectangle::new(location, output_transform.transform_size(plane_size));
+    output_transform.transform_rect_in(on_output, &output_size).loc
+}
+
+/// Copies a picture into the buffer of a cursor plane, turned as the output is. The transform is the inverted one that
+/// everything is rendered with, and the strides are in bytes.
+fn copy_turned(
+    (src, src_stride): (&[u8], usize),
+    size: Size<i32, Physical>,
+    (dst, dst_stride): (&mut [u8], usize),
+    plane_size: Size<i32, Physical>,
+    bytes: usize,
+    output_transform: Transform,
+) -> bool {
+    let on_output = output_transform.transform_size(plane_size);
+    if size.w > on_output.w || size.h > on_output.h {
+        return false;
+    }
+    (0..size.h).all(|y| {
+        (0..size.w).all(|x| {
+            let pixel = Rectangle::new((x, y).into(), (1, 1).into());
+            let to = output_transform.transform_rect_in(pixel, &on_output).loc;
+            let from = y as usize * src_stride + x as usize * bytes;
+            let to = to.y as usize * dst_stride + to.x as usize * bytes;
+            match (src.get(from..from + bytes), dst.get_mut(to..to + bytes)) {
+                (Some(from), Some(to)) => {
+                    to.copy_from_slice(from);
+                    true
+                }
+                _ => false,
+            }
+        })
+    })
+}
+
 #[profiling::function]
 fn copy_element_to_cursor_bo<R, E>(
     renderer: &mut R,
@@ -4573,13 +4618,13 @@ where
     };
 
     let element_src = element.src();
-    let element_scale = element_src.size / element_size.to_f64();
+    let upright_size = output_transform.transform_size(element_size);
+    let element_scale = element_src.size / upright_size.to_f64();
 
-    // We only copy if no crop, scale or transform is active
+    // We only copy if no crop, scale or transform of the element is active
     if element_src.loc != Point::default()
         || element_scale != Scale::from(1f64)
         || element.transform() != Transform::Normal
-        || output_transform != Transform::Normal
     {
         return false;
     }
@@ -4589,7 +4634,24 @@ where
     let bo_len = bo_stride * bo.height() as usize;
 
     let mut copy_to_bo = |src: &[u8], src_stride: usize, src_bpp: usize, src_width: i32, src_height: i32| {
-        if src_stride == bo_stride && src.len() <= bo_len {
+        // A client can show the first part of a buffer that is larger than the plane.
+        if (src_width, src_height) != (upright_size.w, upright_size.h) {
+            return false;
+        }
+        if output_transform != Transform::Normal {
+            let res = bo.map_mut(0, 0, cursor_size.w as u32, cursor_size.h as u32, |mbo| {
+                let stride = mbo.stride() as usize;
+                copy_turned(
+                    (src, src_stride),
+                    (src_width, src_height).into(),
+                    (mbo.buffer_mut(), stride),
+                    cursor_size,
+                    src_bpp / 8,
+                    output_transform,
+                )
+            });
+            res.unwrap_or(false)
+        } else if src_stride == bo_stride && src.len() <= bo_len {
             bo.write(src).is_ok()
         } else {
             let res = bo.map_mut(0, 0, cursor_size.w as u32, cursor_size.h as u32, |mbo| {
