@@ -281,9 +281,10 @@ where
                 cursor_begin,
                 cursor_end,
             } => {
-                self.text_input_handle.with_text_input_of_input_method(|ti| {
-                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
-                });
+                if !self.text_input_handle.withheld() {
+                    self.text_input_handle
+                        .preedit_string(Some(text), cursor_begin, cursor_end);
+                }
             }
             zwp_input_method_v2::Request::DeleteSurroundingText {
                 before_length,

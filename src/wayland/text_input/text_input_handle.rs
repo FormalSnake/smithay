@@ -21,6 +21,39 @@ pub(crate) struct TextInput {
     /// [`TextInputActivation::input_method_may_use`].
     withheld: bool,
     compositor_input_method: bool,
+    composition: Composition,
+}
+
+/// What an input method is not done with in the active field.
+#[derive(Default, Debug)]
+struct Composition {
+    /// As of the last `done`.
+    preedit: Option<Preedit>,
+    /// For the next `done`.
+    pending: Option<Preedit>,
+    /// An input method has sent something that waits for its `done`.
+    unfinished: bool,
+}
+
+/// A text and where the cursor begins and ends in it.
+type Preedit = (String, i32, i32);
+
+impl Composition {
+    /// Forget it as the field it was for goes. `text_input` still has what was sent without a
+    /// `done`, and the next one, for whatever field that is, would apply it.
+    fn end(&mut self, text_input: &ZwpTextInputV3) {
+        if self.unfinished {
+            take_back(text_input);
+        }
+        *self = Self::default();
+    }
+}
+
+/// Take back what a text-input was sent, as of the next `done`.
+fn take_back(text_input: &ZwpTextInputV3) {
+    text_input.preedit_string(None, 0, 0);
+    text_input.commit_string(None);
+    text_input.delete_surrounding_text(0, 0);
 }
 
 impl TextInput {
@@ -130,7 +163,16 @@ impl TextInputHandle {
     /// Send `leave` on the text-input instance for the currently focused
     /// surface.
     pub fn leave(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        // Its surface may be gone already, and the text input is used for the next one.
+        let active = inner.instances.iter().find(|text_input| {
+            Some(text_input.instance.id()).as_ref() == inner.active_text_input_id.as_ref()
+        });
+        match active {
+            Some(text_input) => inner.composition.end(&text_input.instance),
+            None => inner.composition = Composition::default(),
+        }
         // Leaving clears the active text input.
         inner.active_text_input_id = None;
         inner.withheld = false;
@@ -206,6 +248,8 @@ impl TextInputHandle {
     /// the state should be discarded and wrong serial sent.
     pub fn done(&self, discard_state: bool) {
         let mut inner = self.inner.lock().unwrap();
+        inner.composition.preedit = inner.composition.pending.take();
+        inner.composition.unfinished = false;
         inner.with_active_text_input(|text_input, _, serial| {
             if discard_state {
                 debug!("discarding text-input state due to serial");
@@ -214,6 +258,40 @@ impl TextInputHandle {
             } else {
                 text_input.done(serial);
             }
+        });
+    }
+
+    /// Set the text that is being composed in the active field, as of the next [`done`](Self::done).
+    ///
+    /// Unlike `preedit_string` on the text-input itself, this has the composition stay when a
+    /// commit of the client is answered.
+    pub fn preedit_string(&self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.with_active_text_input(|text_input, _, _| {
+            text_input.preedit_string(text.clone(), cursor_begin, cursor_end);
+        });
+        inner.composition.pending = text
+            .filter(|text| !text.is_empty())
+            .map(|text| (text, cursor_begin, cursor_end));
+        inner.composition.unfinished = true;
+    }
+
+    /// Tell the client that its last commit has arrived.
+    ///
+    /// A client may hold back its cursor rectangle and surrounding text until the serial of a
+    /// `done` is the number of its commits. Chromium does. A `done` also ends a composition that
+    /// is not sent along with it.
+    fn answer_commit(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.composition.unfinished {
+            return;
+        }
+        let preedit = inner.composition.preedit.clone();
+        inner.with_active_text_input(|text_input, _, serial| {
+            if let Some((text, begin, end)) = &preedit {
+                text_input.preedit_string(Some(text.clone()), *begin, *end);
+            }
+            text_input.done(serial);
         });
     }
 
@@ -246,6 +324,7 @@ impl TextInputHandle {
         F: FnMut(&ZwpTextInputV3),
     {
         if !self.withheld() {
+            self.inner.lock().unwrap().composition.unfinished = true;
             self.with_active_text_input(|ti, _| f(ti));
         }
     }
@@ -257,11 +336,8 @@ impl TextInputHandle {
 
     /// Take back what an input method has sent to the active field, applied or not.
     pub(crate) fn drop_input_method_state(&self) {
-        self.with_active_text_input(|ti, _surface| {
-            ti.preedit_string(None, 0, 0);
-            ti.commit_string(None);
-            ti.delete_surrounding_text(0, 0);
-        });
+        self.inner.lock().unwrap().composition = Composition::default();
+        self.with_active_text_input(|ti, _surface| take_back(ti));
         self.done(false);
     }
 
@@ -378,10 +454,12 @@ where
                 match new_state.enable {
                     Some(true) => {
                         *active_text_input_id = Some(resource.id());
+                        inner.composition.end(resource);
                     }
                     Some(false) => {
                         *active_text_input_id = None;
                         inner.withheld = false;
+                        inner.composition.end(resource);
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         self.input_method_handle.deactivate_input_method(state);
@@ -406,8 +484,10 @@ where
                 self.handle.inner.lock().unwrap().withheld = withheld;
 
                 let enabled = new_state.enable == Some(true);
+                let taken_away =
+                    withheld && was_active && !was_withheld && self.input_method_handle.has_instance();
                 if withheld {
-                    if was_active && !was_withheld && self.input_method_handle.has_instance() {
+                    if taken_away {
                         self.handle.drop_input_method_state();
                         self.input_method_handle.deactivate_input_method(state);
                     }
@@ -416,6 +496,10 @@ where
                 }
                 if enabled {
                     state.activated(new_state.content_type);
+                }
+                // Taking back what the input method wrote has answered already.
+                if !taken_away {
+                    self.handle.answer_commit();
                 }
                 if withheld {
                     return;
@@ -469,6 +553,7 @@ where
             if destroyed_active {
                 inner.active_text_input_id = None;
                 inner.withheld = false;
+                inner.composition = Composition::default();
             }
             let destroyed_focused = inner
                 .focus

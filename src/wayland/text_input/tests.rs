@@ -333,7 +333,171 @@ fn compositor_commits_text_into_a_field_made_after_focus() {
         .text_input()
         .with_active_text_input(|ti, _| ti.commit_string(Some("🦀".into())));
     f.seat.text_input().done(false);
-    assert_eq!(f.events(), ["commit 🦀", "done 1"]);
+    assert_eq!(f.events(), ["done 1", "commit 🦀", "done 1"]);
+}
+
+#[test]
+fn a_commit_is_answered_and_the_composition_stays() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+    let preedit = "PreeditString { text: Some(\"に\"), cursor_begin: 0, cursor_end: 3 }";
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    field.commit();
+    assert_eq!(f.events(), ["enter"], "nothing is enabled");
+    field.enable();
+    field.commit();
+    assert_eq!(f.events(), ["done 2"]);
+    field.set_cursor_rectangle(1, 2, 3, 4);
+    field.commit();
+    assert_eq!(f.events(), ["done 3"]);
+
+    // Of the compositor.
+    f.seat.text_input().preedit_string(Some("に".into()), 0, 3);
+    f.seat.text_input().done(false);
+    assert_eq!(f.events(), [preedit, "done 3"]);
+    field.commit();
+    assert_eq!(f.events(), [preedit, "done 4"]);
+    f.seat
+        .text_input()
+        .with_active_text_input(|ti, _| ti.commit_string(Some("二".into())));
+    f.seat.text_input().done(false);
+    assert_eq!(f.events(), ["commit 二", "done 4"]);
+    field.commit();
+    assert_eq!(f.events(), ["done 5"]);
+
+    // Of an input method, which applies what it sends itself.
+    let input_method = f.input_method();
+    input_method.set_preedit_string("に".into(), 0, 3);
+    assert_eq!(f.events(), [preedit]);
+    field.commit();
+    assert_eq!(f.events(), NOTHING);
+    input_method.commit(1);
+    assert_eq!(f.events(), ["done 6"]);
+    field.commit();
+    assert_eq!(f.events(), [preedit, "done 7"]);
+
+    // A password is not for input methods, and its caret is still wanted.
+    field.enable();
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    f.events();
+    field.commit();
+    assert_eq!(f.events(), ["done 9"]);
+    field.disable();
+    field.commit();
+    assert_eq!(f.events(), NOTHING);
+}
+
+const TAKEN_BACK: [&str; 3] = [
+    "PreeditString { text: None, cursor_begin: 0, cursor_end: 0 }",
+    "commit ",
+    "DeleteSurroundingText { before_length: 0, after_length: 0 }",
+];
+
+#[test]
+fn what_an_input_method_did_not_finish_never_reaches_the_next_field() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    field.enable();
+    field.commit();
+    f.events();
+
+    // The same field turns into one for a password.
+    input_method.set_preedit_string("a".into(), 0, 1);
+    f.events();
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    f.events();
+    field.commit();
+    assert_eq!(f.events(), ["done 3"]);
+
+    // Another one follows it, on the same object.
+    for (disables, commits) in [(true, 6), (false, 8)] {
+        field.enable();
+        field.commit();
+        f.events();
+        input_method.commit_string("b".into());
+        assert_eq!(f.events(), ["commit b"]);
+        if disables {
+            field.disable();
+            field.commit();
+            assert_eq!(f.events(), TAKEN_BACK);
+        }
+        field.enable();
+        field.set_content_type(Hint::None, Purpose::Password);
+        field.commit();
+        let events = f.events();
+        assert_eq!(events.last().unwrap(), &format!("done {commits}"));
+        if disables {
+            assert_eq!(events.len(), 1);
+        } else {
+            assert_eq!(events[..3], TAKEN_BACK);
+        }
+    }
+
+    // The window loses the keyboard.
+    field.enable();
+    field.commit();
+    f.events();
+    input_method.commit_string("b".into());
+    f.events();
+    let keyboard = f.seat.get_keyboard().unwrap();
+    keyboard.set_focus(&mut f.server, None, SERIAL_COUNTER.next_serial());
+    let events = f.events();
+    assert_eq!(events[..3], TAKEN_BACK);
+    assert_eq!(events[3], "leave");
+}
+
+#[test]
+fn what_an_input_method_did_not_finish_goes_with_a_surface_that_is_destroyed() {
+    use zwp_text_input_v3::{ContentHint as Hint, ContentPurpose as Purpose};
+
+    let mut f = Fixture::new();
+    let next = f.server.surface.clone();
+    let compositor: wl_compositor::WlCompositor = f.globals.bind(&f.queue.handle(), 1..=6, ()).unwrap();
+    let surface = compositor.create_surface(&f.queue.handle(), ());
+    f.roundtrip();
+    let keyboard = f.seat.get_keyboard().unwrap();
+    let focus = f.server.surface.clone();
+    keyboard.set_focus(&mut f.server, focus, SERIAL_COUNTER.next_serial());
+
+    let field = f.text_field();
+    let input_method = f.input_method();
+    field.enable();
+    field.commit();
+    f.events();
+    input_method.commit_string("b".into());
+    f.events();
+    surface.destroy();
+    f.roundtrip();
+    keyboard.set_focus(&mut f.server, next, SERIAL_COUNTER.next_serial());
+    let mut events = f.events();
+    field.enable();
+    field.set_content_type(Hint::None, Purpose::Password);
+    field.commit();
+    events.extend(f.events());
+    let taken_back = events.iter().position(|event| event == "commit ").unwrap();
+    let applied = events.iter().position(|event| event == "done 2").unwrap();
+    assert!(taken_back < applied, "{events:?}");
+}
+
+#[test]
+fn an_input_method_that_goes_takes_its_composition_along() {
+    let mut f = Fixture::new();
+    let field = f.text_field();
+    let input_method = f.input_method();
+    field.enable();
+    field.commit();
+    input_method.set_preedit_string("a".into(), 0, 1);
+    f.events();
+    input_method.destroy();
+    f.events();
+    field.commit();
+    assert_eq!(f.events(), ["done 2"]);
 }
 
 #[test]
@@ -511,6 +675,7 @@ fn an_input_method_neither_hears_of_a_withheld_field_nor_writes_into_it() {
         input_method.commit(0);
         f.events()
     };
+    assert_eq!(f.events(), ["done 1", "done 2"]);
     assert_eq!(write(&mut f), NOTHING);
     f.seat
         .text_input()
@@ -526,6 +691,7 @@ fn an_input_method_neither_hears_of_a_withheld_field_nor_writes_into_it() {
     field.set_surrounding_text("hello".into(), 5, 5);
     field.commit();
     assert_eq!(f.heard_by_input_method(), ["activate", "text hello", "done"]);
+    assert_eq!(f.events(), ["done 4"]);
     assert_eq!(write(&mut f).len(), 4);
 }
 
@@ -567,7 +733,7 @@ fn a_field_is_withheld_and_given_back_while_it_is_in_use() {
     assert_eq!(f.heard_by_input_method(), ["activate", "Email", "done"]);
     input_method.commit_string("c".into());
     input_method.commit(3);
-    assert_eq!(f.events(), ["commit c", "done 3"]);
+    assert_eq!(f.events(), ["done 3", "commit c", "done 3"]);
 }
 
 #[test]
@@ -591,7 +757,7 @@ fn the_next_surface_is_not_withheld() {
     field.commit();
     assert_eq!(f.heard_by_input_method(), ["activate", "done"]);
     input_method.commit_string("a".into());
-    assert_eq!(f.events(), ["commit a"]);
+    assert_eq!(f.events(), ["done 2", "commit a"]);
 }
 
 #[test]
