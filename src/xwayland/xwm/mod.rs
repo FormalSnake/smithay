@@ -843,6 +843,30 @@ impl X11Wm {
         <D as SeatHandler>::TouchFocus: DndFocus<D>,
         D: 'static,
     {
+        let wm = Self::prepare_wm(handle, dh, connection, client)?;
+        wm.accept_clients()?;
+        Ok(wm)
+    }
+
+    /// Like [`X11Wm::start_wm`], but no X11 client can connect until [`X11Wm::accept_clients`]
+    ///
+    /// Many clients read the XSETTINGS and the properties of the root window only once, so those have to be there before the
+    /// first one.
+    pub fn prepare_wm<D>(
+        handle: LoopHandle<'static, D>,
+        dh: &DisplayHandle,
+        connection: UnixStream,
+        client: wayland_server::Client,
+    ) -> Result<Self, Box<dyn std::error::Error>>
+    where
+        D: XwmHandler,
+        D: xwayland_shell::XWaylandShellHandler,
+        D: SeatHandler,
+        D: DndGrabHandler,
+        <D as SeatHandler>::PointerFocus: DndFocus<D>,
+        <D as SeatHandler>::TouchFocus: DndFocus<D>,
+        D: 'static,
+    {
         let id = XwmId(xwm_id::next());
         let span = debug_span!("xwayland_wm", id = id.0);
         let _guard = span.enter();
@@ -912,7 +936,6 @@ impl X11Wm {
             conn.xfixes_set_client_disconnect_mode(ClientDisconnectFlags::TERMINATE)?;
         }
 
-        // Tell XWayland that we are the WM by acquiring the WM_S0 selection. No X11 clients are accepted before this.
         let win = conn.generate_id()?;
         conn.create_window(
             screen.root_depth,
@@ -928,7 +951,6 @@ impl X11Wm {
             x11rb::COPY_FROM_PARENT,
             &Default::default(),
         )?;
-        conn.set_selection_owner(win, atoms.WM_S0, x11rb::CURRENT_TIME)?;
         conn.set_selection_owner(win, atoms._NET_WM_CM_S0, x11rb::CURRENT_TIME)?;
         conn.composite_redirect_subwindows(screen.root, Redirect::MANUAL)?;
 
@@ -1102,6 +1124,15 @@ impl X11Wm {
             })
         })?;
         Ok(wm)
+    }
+
+    /// Lets X11 clients connect
+    ///
+    /// Xwayland accepts none before a window manager owns the `WM_S0` selection.
+    pub fn accept_clients(&self) -> Result<(), ConnectionError> {
+        self.conn
+            .set_selection_owner(*self.wm_window, self.atoms.WM_S0, x11rb::CURRENT_TIME)?;
+        self.conn.flush()
     }
 
     /// Id of this X11 WM
