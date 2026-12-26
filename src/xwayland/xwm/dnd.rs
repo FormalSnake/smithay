@@ -126,8 +126,10 @@ impl XWmDnd {
         }
     }
 
-    /// The drag of the X client is over.
+    /// The drag of the X client is over, and nothing more can be read of it. The selection can be that of another drag
+    /// by now, so an answer that is still to come is not waited for.
     fn end_active_drag(&mut self) {
+        self.selection.pending_transfers.lock().unwrap().clear();
         if let Some(drag) = self.active_drag.take() {
             drag.state.lock().unwrap().x11 = X11State::Finished;
         }
@@ -160,6 +162,7 @@ impl XWmDnd {
         xwm.dnd.selection.owner = event.owner;
         if xwm.dnd.selection.owner == *xwm.dnd.selection.window {
             xwm.dnd.selection.timestamp = event.timestamp;
+            xwm.dnd.end_active_drag();
             return Ok(());
         }
 
@@ -178,6 +181,13 @@ impl XWmDnd {
             xwm.dnd.active_offer = None;
         }
 
+        // A client that gives up the selection after its drop can still answer what it was asked before.
+        let gives_up = event.owner == x11rb::NONE && event.subtype == SelectionEvent::SET_SELECTION_OWNER;
+        let has_dropped = |drag: &XwmActiveDrag| drag.state.lock().unwrap().x11 == X11State::Dropped;
+        if gives_up && xwm.dnd.active_drag.as_ref().is_some_and(has_dropped) {
+            return Ok(());
+        }
+
         if let Some(active_drag) = xwm.dnd.active_drag.as_ref() {
             if active_drag.owner == xwm.dnd.selection.owner && active_drag.state.lock().unwrap().is_going_on()
             {
@@ -191,10 +201,6 @@ impl XWmDnd {
 
         if event.owner == x11rb::NONE {
             trace!("XDND selection went away");
-            if event.subtype != SelectionEvent::SET_SELECTION_OWNER {
-                // The client is gone and answers nothing any more.
-                xwm.dnd.selection.pending_transfers.lock().unwrap().clear();
-            }
             xwm.dnd.end_active_drag();
             return Ok(());
         }
@@ -410,6 +416,9 @@ impl XWmDnd {
             let data = enter_msg.as_data32();
 
             trace!("Got XDND enter msg: {:?}", data);
+            if matches!(drag_state.x11, X11State::Dropped | X11State::Finished) {
+                return Ok(());
+            }
             if drag_state.source.is_some_and(|w| w != data[0]) {
                 debug!(
                     "Received XdndEnter from unknown source (got: {}, state: {:?}), ignoring..",
@@ -499,6 +508,9 @@ impl XWmDnd {
             let data = leave_msg.as_data32();
             trace!("Got XDND leave msg: {:?}", data);
 
+            if matches!(state.x11, X11State::Dropped | X11State::Finished) {
+                return Ok(());
+            }
             if state.source.is_none_or(|w| w != data[0]) {
                 debug!(
                     "Received XdndLeave from unknown source (got: {}, expected: {:?}), ignoring..",
@@ -527,7 +539,7 @@ impl XWmDnd {
         let data = drop_msg.as_data32();
         trace!("Got XDND drop msg: {:?}", data);
 
-        if state.source.is_none_or(|w| w != data[0]) {
+        if state.source.is_none_or(|w| w != data[0]) || state.x11 != X11State::Active {
             debug!(
                 "Received XdndDrop from unknown source (got: {}, expected: {:?}), ignoring..",
                 data[0], state.source
@@ -555,8 +567,7 @@ impl XWmDnd {
                 })
             }
         };
-        std::mem::drop(state);
-        self.active_drag = None;
+        // It is kept until the selection is that of another drag, which ends it.
         self.xdnd_active.store(false, Ordering::Release);
         done
     }
@@ -823,7 +834,10 @@ impl Source for XwmDndSource {
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
         let mut state = self.state.lock().unwrap();
-        if !state.metadata.mime_types.iter().any(|m| m == mime_type) {
+        // The target can keep its offer, and the selection can be that of another drag by now.
+        let is_over = matches!(state.wayland, WlState::Cancelled | WlState::Finished)
+            || !matches!(state.x11, X11State::Active | X11State::Dropped);
+        if is_over || !state.metadata.mime_types.iter().any(|m| m == mime_type) {
             return;
         }
 
