@@ -217,11 +217,46 @@ use crate::{
     backend::allocator::{
         Format, Fourcc, Modifier,
         dmabuf::{Dmabuf, DmabufFlags, Plane},
+        format::get_bpp,
     },
     utils::{SealedFile, UnmanagedResource, ids::id_gen},
 };
 
 use super::{buffer::BufferHandler, compositor};
+
+/// How many bytes the first plane of an image in one of Intel's layouts needs, when it has at least one row. None for all other
+/// layouts, and when not enough is known.
+///
+/// Its tiles have 4 KiB and are in rows. Mesa 26.3 leaves out those of the last row that lie beyond the width, so that can be
+/// less than the stride times the height.
+fn bytes_of_tiles(modifier: Modifier, format: Fourcc, width: u32, height: u32, stride: u32) -> Option<u64> {
+    const INTEL: u64 = 1 << 56;
+    // The bytes of a row in a tile, and its rows. `drm_fourcc.h` has them for each number.
+    let number = u64::from(modifier).checked_sub(INTEL)?;
+    let (across, down) = match number {
+        // X
+        1 => (512, 8),
+        // Y and 4, also with compression, which has planes of its own. Those of Yf depend on the format.
+        2 | 4 | 6..=17 => (128, 32),
+        _ => return None,
+    };
+    if !stride.is_multiple_of(across) {
+        return None;
+    }
+    // Of these two the number is for all planes together.
+    let bits = match format {
+        Fourcc::Nv12 | Fourcc::Yuv420 => 8,
+        format => get_bpp(format)?,
+    };
+    let used = match number {
+        // The driver has the compression of whole rows only, and Mesa leaves out nothing.
+        6..=8 => stride as u64,
+        _ => (width as u64 * bits as u64).div_ceil(8).min(stride as u64),
+    };
+    let used = used.div_ceil(across as u64);
+    let whole = height.div_ceil(down).checked_sub(1)?;
+    Some(whole as u64 * down as u64 * stride as u64 + used * 4096)
+}
 
 fn dmabuf_flags_from_wire(raw: u32) -> DmabufFlags {
     DmabufFlags::from_bits_retain(raw)
@@ -1107,6 +1142,7 @@ impl DmabufParamsData {
         }
 
         // 3. Validate all the planes
+        let modifier = self.modifier.lock().unwrap().unwrap_or(Modifier::Invalid);
         let mut planes = self.planes.lock().unwrap();
 
         for plane in &*planes {
@@ -1151,7 +1187,9 @@ impl DmabufParamsData {
                 }
 
                 // Planes > 0 can be subsampled, in which case 'size' will be smaller than expected.
-                if plane.plane_idx == 0 && end as u64 > size {
+                let end = bytes_of_tiles(modifier, format, width as u32, height as u32, plane.stride)
+                    .map_or(end as u64, |bytes| plane.offset as u64 + bytes);
+                if plane.plane_idx == 0 && end > size {
                     params.post_error(
                         zwp_linux_buffer_params_v1::Error::OutOfBounds,
                         format!(
@@ -1165,7 +1203,6 @@ impl DmabufParamsData {
             }
         }
 
-        let modifier = self.modifier.lock().unwrap().unwrap_or(Modifier::Invalid);
         let mut buf = Dmabuf::builder(
             (width, height),
             format,
@@ -1208,3 +1245,64 @@ impl DmabufParamsData {
 }
 
 id_gen!(global_id);
+
+#[cfg(test)]
+mod tests {
+    use super::{Fourcc, Modifier, bytes_of_tiles};
+
+    const X: u64 = 1 << 56 | 1;
+    const TILE_4_COMPRESSED: u64 = 1 << 56 | 15;
+
+    fn bytes(modifier: u64, size: (u32, u32), stride: u32) -> Option<u64> {
+        bytes_of_tiles(Modifier::from(modifier), Fourcc::Argb8888, size.0, size.1, stride)
+    }
+
+    /// The first is what Mesa 26.3 gives such a buffer, for its next plane begins there.
+    #[test]
+    fn an_image_in_tiles_needs_the_last_row_only_as_far_as_it_is_wide() {
+        assert_eq!(bytes(TILE_4_COMPRESSED, (1, 64), 512), Some(5 * 4096));
+        assert_eq!(bytes(TILE_4_COMPRESSED, (32, 64), 512), Some(5 * 4096));
+        assert_eq!(bytes(TILE_4_COMPRESSED, (33, 64), 512), Some(6 * 4096));
+        assert_eq!(bytes(TILE_4_COMPRESSED, (128, 64), 512), Some(512 * 64));
+        assert_eq!(
+            bytes(TILE_4_COMPRESSED, (1, 65), 512),
+            Some(9 * 4096),
+            "a row that is begun"
+        );
+        assert_eq!(bytes(X, (1, 8), 1024), Some(4096));
+        assert_eq!(bytes(X, (200, 9), 1024), Some(4 * 4096));
+    }
+
+    #[test]
+    fn with_the_compression_of_generation_12_the_last_row_is_whole() {
+        for modifier in [6, 7, 8] {
+            assert_eq!(bytes(1 << 56 | modifier, (1, 64), 512), Some(512 * 64));
+        }
+    }
+
+    #[test]
+    fn the_first_plane_of_a_video_has_one_byte_for_a_pixel() {
+        let tile_4 = Modifier::from(1 << 56 | 9);
+        assert_eq!(bytes_of_tiles(tile_4, Fourcc::Nv12, 100, 34, 512), Some(5 * 4096));
+        assert_eq!(
+            bytes_of_tiles(tile_4, Fourcc::Yuv420, 100, 34, 512),
+            Some(5 * 4096)
+        );
+    }
+
+    #[test]
+    fn what_is_not_known_to_have_these_tiles_is_not_guessed() {
+        let others = [
+            0,
+            u64::from(Modifier::Invalid),
+            2 << 56 | 2,
+            3 << 56 | 2,
+            1 << 56 | 3,
+            1 << 56 | 18,
+        ];
+        for modifier in others {
+            assert_eq!(bytes(modifier, (1, 64), 512), None, "{modifier:x}");
+        }
+        assert_eq!(bytes(X, (1, 64), 500), None);
+    }
+}
