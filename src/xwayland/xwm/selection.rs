@@ -3,6 +3,7 @@ use std::{
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use calloop::{LoopHandle, RegistrationToken};
@@ -121,6 +122,7 @@ pub struct OutgoingTransfer {
     pub property_set: bool,
     /// Nothing more is read before the requestor has taken what there is.
     pub paused: bool,
+    pub began: Instant,
     pub flush_property_on_delete: bool,
     /// The final 0-byte data chunk has been sent, denoting the completion of this transfer
     pub sent_finished: bool,
@@ -252,14 +254,44 @@ impl XWmSelection {
         }) || self.pending_transfers.lock().unwrap().remove(window).is_some()
     }
 
-    /// Makes room for one more transfer from an X client. The oldest one without an answer gives way.
-    pub fn make_room(&mut self) -> bool {
+    /// Ends the oldest request that no X client has answered, if there are too many.
+    ///
+    /// The numbers of the windows go up.
+    pub fn make_room_for_pending(&self) {
         let mut pending = self.pending_transfers.lock().unwrap();
-        if self.incoming.len() + pending.len() < MAX_TRANSFERS {
-            return true;
+        if pending.len() >= MAX_TRANSFERS {
+            if let Some(oldest) = pending.keys().min().copied() {
+                warn!("Too many requests to X clients, ending the oldest");
+                pending.remove(&oldest);
+            }
         }
-        let oldest = pending.keys().min().copied();
-        oldest.is_some_and(|oldest| pending.remove(&oldest).is_some())
+    }
+
+    /// The same for transfers from X clients.
+    pub fn make_room_for_incoming<D>(&mut self, handle: &LoopHandle<'_, D>) {
+        if self.incoming.len() >= MAX_TRANSFERS {
+            let oldest = self.incoming.keys().min().copied();
+            if let Some(transfer) = oldest.and_then(|oldest| self.incoming.remove(&oldest)) {
+                warn!("Too many transfers from X clients, ending the oldest");
+                transfer.destroy(handle);
+            }
+        }
+    }
+
+    /// The same for transfers to X clients.
+    pub fn make_room_for_outgoing<D>(&mut self, handle: &LoopHandle<'_, D>) -> Result<(), ReplyOrIdError> {
+        if self.outgoing.len() >= MAX_TRANSFERS {
+            let oldest = self.outgoing.iter().min_by_key(|(_, transfer)| transfer.began);
+            let oldest = oldest.map(|(requestor, _)| *requestor);
+            if let Some(transfer) = oldest.and_then(|oldest| self.outgoing.remove(&oldest)) {
+                warn!("Too many transfers to X clients, ending the oldest");
+                if !transfer.incr {
+                    send_selection_notify_resp(&transfer.conn, &transfer.request, false)?;
+                }
+                transfer.destroy(handle);
+            }
+        }
+        Ok(())
     }
 
     pub fn has_window(&self, window: &X11Window) -> bool {
