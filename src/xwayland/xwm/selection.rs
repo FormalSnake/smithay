@@ -31,6 +31,14 @@ use crate::{
 // and there is no way to query the maximum size, you just get a non-descriptive `Length` error...
 pub const INCR_CHUNK_SIZE: usize = 64 * 1024;
 
+/// How much of a property is read, in units of four bytes. A client can add to one without an end, and
+/// anything larger than a request has to come in parts.
+pub const MAX_PROPERTY: u32 = 4 * 1024 * 1024;
+
+/// How many transfers there can be at a time in each direction. Each has a file descriptor, and one that
+/// the other side never goes on with lasts as long as its window.
+pub const MAX_TRANSFERS: usize = 64;
+
 #[derive(Debug)]
 pub struct XWmSelection {
     pub atom: Atom,
@@ -111,6 +119,8 @@ pub struct OutgoingTransfer {
     pub request: SelectionRequestEvent,
 
     pub property_set: bool,
+    /// Nothing more is read before the requestor has taken what there is.
+    pub paused: bool,
     pub flush_property_on_delete: bool,
     /// The final 0-byte data chunk has been sent, denoting the completion of this transfer
     pub sent_finished: bool,
@@ -242,6 +252,16 @@ impl XWmSelection {
         }) || self.pending_transfers.lock().unwrap().remove(window).is_some()
     }
 
+    /// Makes room for one more transfer from an X client. The oldest one without an answer gives way.
+    pub fn make_room(&mut self) -> bool {
+        let mut pending = self.pending_transfers.lock().unwrap();
+        if self.incoming.len() + pending.len() < MAX_TRANSFERS {
+            return true;
+        }
+        let oldest = pending.keys().min().copied();
+        oldest.is_some_and(|oldest| pending.remove(&oldest).is_some())
+    }
+
     pub fn has_window(&self, window: &X11Window) -> bool {
         self.window == *window
             || self.incoming.contains_key(window)
@@ -261,6 +281,8 @@ pub enum OutgoingAction {
     Done,
     DoneReading,
     WaitForReadable,
+    /// Wait until the requestor has deleted the property
+    WaitForDelete,
 }
 
 pub fn read_selection_callback(
@@ -334,6 +356,9 @@ pub fn read_selection_callback(
             send_selection_notify_resp(conn, &transfer.request, true)?;
             Ok(OutgoingAction::Done)
         }
+    } else if transfer.property_set && transfer.source_data.len() >= INCR_CHUNK_SIZE {
+        transfer.paused = true;
+        Ok(OutgoingAction::WaitForDelete)
     } else {
         Ok(OutgoingAction::WaitForReadable)
     } // nothing to be done, buffered the bytes
@@ -364,6 +389,7 @@ pub fn write_selection_callback(
         Ok(false) => Ok(IncomingAction::WaitForWritable),
         Err(err) => {
             warn!(?err, "Transfer errored");
+            transfer.source_data.clear();
             if transfer.incr {
                 // even if it failed, we still need to drain the incr transfer
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
