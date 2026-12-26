@@ -51,8 +51,12 @@ pub struct XWmSelection {
     pub owner: X11Window,
     pub mime_types: Vec<String>,
     pub timestamp: u32,
-    /// When the owner whose types were asked for took the selection, until it has answered.
-    pub asked: Option<u32>,
+    /// Where the owner is to put its types, until it has answered.
+    pub asked: Option<OwnedX11Window>,
+    /// How many times the selection was claimed for a source without having heard of it, and whether that
+    /// source is gone already.
+    pub claims: u32,
+    pub gone: bool,
 
     pub pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
     pub incoming: HashMap<X11Window, IncomingTransfer>,
@@ -70,6 +74,8 @@ pub struct IncomingTransfer {
     /// How much of the property was read, in units of four bytes, and whether there is more.
     offset: u32,
     more: bool,
+    /// The type of the property and how many bytes it has, by which its parts are known to belong together.
+    whole: (Atom, usize),
 }
 
 impl fmt::Debug for IncomingTransfer {
@@ -95,7 +101,13 @@ impl IncomingTransfer {
             written: 0,
             offset: 0,
             more: false,
+            whole: (x11rb::NONE, 0),
         }
+    }
+
+    /// Whether the property has more than was read of it.
+    pub fn has_more(&self) -> bool {
+        self.more
     }
 
     /// Whether everything that was read is written, and nothing of the property is left.
@@ -103,7 +115,7 @@ impl IncomingTransfer {
         self.written == self.source_data.len() && !self.more
     }
 
-    /// Reads the next part of the property. Returns its type, or none when there is no such part.
+    /// Reads the next part of the property. Returns its type, or none when it is gone or another one.
     pub fn read_part(
         &mut self,
         conn: &RustConnection,
@@ -119,9 +131,15 @@ impl IncomingTransfer {
                 PART,
             )?
             .reply_unchecked()?;
-        let Some(part) = part else {
+        let Some(part) = part.filter(|part| part.type_ != x11rb::NONE) else {
             return Ok(None);
         };
+        let size = self.offset as usize * 4 + part.value.len() + part.bytes_after as usize;
+        if self.offset == 0 {
+            self.whole = (part.type_, size);
+        } else if self.whole != (part.type_, size) {
+            return Ok(None);
+        }
         self.offset += part.value.len() as u32 / 4;
         self.more = part.bytes_after > 0;
         self.source_data = part.value;
@@ -129,7 +147,8 @@ impl IncomingTransfer {
         Ok(Some(part.type_))
     }
 
-    /// Deletes the property, which asks for the next one of an incremental transfer.
+    /// Deletes the property, by which its owner knows that it was read. In an incremental transfer the next one
+    /// follows.
     pub fn next_property(&mut self, conn: &RustConnection, atoms: &Atoms) -> Result<(), ConnectionError> {
         self.source_data = Vec::new();
         self.written = 0;
@@ -300,6 +319,8 @@ impl XWmSelection {
             mime_types: Vec::new(),
             timestamp: x11rb::CURRENT_TIME,
             asked: None,
+            claims: 0,
+            gone: false,
             pending_transfers: Arc::new(Mutex::new(HashMap::new())),
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
@@ -371,6 +392,7 @@ impl XWmSelection {
 
     pub fn has_window(&self, window: &X11Window) -> bool {
         self.window == *window
+            || self.asked.as_ref().is_some_and(|asked| *asked == *window)
             || self.incoming.contains_key(window)
             || self.pending_transfers.lock().unwrap().contains_key(window)
     }
@@ -498,8 +520,8 @@ pub fn write_selection_callback(
         // Even if it failed, an incremental transfer still has to be drained.
         Err(err) => debug!(?err, "Transfer errored"),
     }
+    transfer.next_property(conn, atoms)?;
     if transfer.incr {
-        transfer.next_property(conn, atoms)?;
         Ok(IncomingAction::WaitForProperty)
     } else {
         debug!(?transfer, "Non-Incr Transfer complete!");

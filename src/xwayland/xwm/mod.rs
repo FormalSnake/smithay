@@ -590,6 +590,12 @@ pub trait XwmHandler {
         let _ = (xwm, selection, mime_types);
     }
 
+    /// An X client has taken a selection. What it offers is asked for, and nothing of an earlier offer can
+    /// be read any more.
+    fn selection_taken(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        let _ = (xwm, selection);
+    }
+
     /// A proviously set selection of an X client got cleared
     fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
         let _ = (xwm, selection);
@@ -1382,8 +1388,14 @@ impl X11Wm {
         if let Some(mime_types) = mime_types {
             selection.mime_types = mime_types;
             selection.asked = None;
+            selection.claims += 1;
+            selection.gone = false;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
+        } else if selection.claims > 0 {
+            // It is given up when it is known to be ours, or that of an X client could go instead.
+            selection.mime_types = Vec::new();
+            selection.gone = true;
         } else if selection.owner == *selection.window {
             selection.mime_types = Vec::new();
             self.conn
@@ -2060,6 +2072,11 @@ where
             selection.asked = None;
             if selection.owner == *selection.window {
                 selection.timestamp = n.timestamp;
+                selection.claims = selection.claims.saturating_sub(1);
+                if selection.claims == 0 && std::mem::take(&mut selection.gone) {
+                    conn.set_selection_owner(x11rb::NONE, selection.atom, n.timestamp)?;
+                    conn.flush()?;
+                }
                 return Ok(());
             }
 
@@ -2071,15 +2088,35 @@ where
                 return Ok(());
             }
 
-            // Actually query the new selection, which will give us a SelectionNotify event
-            selection.asked = Some(n.timestamp);
+            // Actually query the new selection, which will give us a SelectionNotify event. The window is for
+            // this one question, so that nobody else's answer can be taken for the one to it.
+            let window = conn.generate_id()?;
+            conn.create_window(
+                xwm.screen.root_depth,
+                window,
+                xwm.screen.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                xwm.screen.root_visual,
+                &CreateWindowAux::new(),
+            )?;
+            selection.asked = Some(OwnedX11Window::new(window, &conn));
             conn.convert_selection(
-                *selection.window,
+                window,
                 selection.atom,
                 xwm.atoms.TARGETS,
                 xwm.atoms._WL_SELECTION,
                 n.timestamp,
             )?;
+            conn.flush()?;
+            if let Some(selection) = selection.type_() {
+                drop(_guard);
+                state.selection_taken(xwm_id, selection);
+            }
         }
         Event::SelectionNotify(n) => {
             let selection = match n.selection {
@@ -2092,24 +2129,15 @@ where
             match n.target {
                 x if x == xwm.atoms.TARGETS => {
                     // One that has lost the selection meanwhile can still answer.
-                    let is_answer = |asked| n.time == asked || n.time == x11rb::CURRENT_TIME;
-                    if n.requestor != *selection.window || !selection.asked.is_some_and(is_answer) {
+                    let Some(window) = selection.asked.take_if(|window| **window == n.requestor) else {
                         debug!(
                             requestor = n.requestor,
                             "Ignoring the types of an older selection"
                         );
                         return Ok(());
-                    }
-                    selection.asked = None;
+                    };
                     if let Some(prop) = conn
-                        .get_property(
-                            true,
-                            *selection.window,
-                            xwm.atoms._WL_SELECTION,
-                            AtomEnum::ANY,
-                            0,
-                            4096,
-                        )?
+                        .get_property(true, *window, xwm.atoms._WL_SELECTION, AtomEnum::ANY, 0, 4096)?
                         .reply_unchecked()?
                     {
                         if prop.type_ == AtomEnum::ATOM.into() {
@@ -2487,6 +2515,10 @@ where
                         // It is deleted once its data is written, which asks for the next part.
                         let waited = transfer.is_idle();
                         let is_there = waited && transfer.read_part(&conn, &xwm.atoms)?.is_some();
+                        if is_there && transfer.is_idle() {
+                            // The last one is empty, and its owner can wait for this as well.
+                            transfer.next_property(&conn, &xwm.atoms)?;
+                        }
                         if is_there && !transfer.is_idle() {
                             let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
                         } else {
@@ -2499,6 +2531,9 @@ where
                             }
                             selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
                         }
+                    } else if transfer.has_more() {
+                        warn!("Selection owner replaced what is being read, aborting transfer");
+                        selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
                     }
                 }
             } else if n.atom == xwm.atoms._NET_WM_SYNC_REQUEST_COUNTER {
