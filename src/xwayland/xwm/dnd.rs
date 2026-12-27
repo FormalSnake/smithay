@@ -363,7 +363,7 @@ impl XWmDnd {
         };
         let data = status_msg.as_data32();
         let mut state = offer.state.lock().unwrap();
-        if state.target != data[0] || state.sent_drop {
+        if state.target != data[0] || state.sent_drop || !state.active {
             return;
         }
 
@@ -404,7 +404,7 @@ impl XWmDnd {
         let data = status_msg.as_data32();
         trace!("Got XDND finished msg: {:?}", data);
         let state = offer.state.lock().unwrap();
-        if data[0] != state.target || !state.sent_drop {
+        if data[0] != state.target || !state.sent_drop || !state.active {
             return;
         }
 
@@ -424,7 +424,9 @@ impl XWmDnd {
     }
 
     pub fn transfer(&mut self, mime_type: impl AsRef<str>, send_fd: OwnedFd) {
-        if let Some(offer) = self.active_offer.as_ref() {
+        // Nothing is given to a target that was given up.
+        let active = |offer: &&XwmActiveOffer| offer.state.lock().unwrap().active;
+        if let Some(offer) = self.active_offer.as_ref().filter(active) {
             offer.source.send(mime_type.as_ref(), send_fd);
         }
     }
@@ -710,7 +712,9 @@ impl XwmSourceState {
     }
 
     fn answer(&self) -> DndAction {
-        if self.accepts && self.wayland != WlState::Cancelled {
+        // The source can have changed what it can do since the target was asked.
+        let can = self.metadata.dnd_actions.contains(&self.active_action);
+        if self.accepts && can && self.wayland != WlState::Cancelled {
             self.active_action
         } else {
             DndAction::None

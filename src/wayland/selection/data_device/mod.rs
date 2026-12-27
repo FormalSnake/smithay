@@ -347,7 +347,10 @@ fn handle_dnd<D, S>(
                 };
                 source.accepted(mime_type);
                 // One of these versions cannot say what it does, which is to copy.
-                if data.accepted && offer.version() < wl_data_offer::REQ_SET_ACTIONS_SINCE {
+                let copies = source
+                    .metadata()
+                    .is_some_and(|meta| meta.dnd_actions.contains(&DndAction::Copy));
+                if data.accepted && copies && offer.version() < wl_data_offer::REQ_SET_ACTIONS_SINCE {
                     source.choose_action(DndAction::Copy);
                 }
             } else if data.finished {
