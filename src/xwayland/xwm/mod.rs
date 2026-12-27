@@ -1425,6 +1425,14 @@ impl X11Wm {
         self.dnd.end();
     }
 
+    /// Has an X client that drags something hear again what is no X11 window.
+    ///
+    /// [`DndFocus::leave`](crate::input::dnd::DndFocus::leave) of an [`X11Surface`] does this. A compositor that
+    /// carries the drag itself calls it when the window that the pointer was over is gone.
+    pub fn show_dnd_proxy(&mut self) -> Result<(), ConnectionError> {
+        self.dnd.show_proxy()
+    }
+
     /// Request to transfer the active `selection` for the provided `mime_type` to the provided file descriptor.
     pub fn send_selection(
         &mut self,

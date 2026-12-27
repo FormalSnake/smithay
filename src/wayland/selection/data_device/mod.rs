@@ -346,6 +346,10 @@ fn handle_dnd<D, S>(
                     None => false,
                 };
                 source.accepted(mime_type);
+                // One of these versions cannot say what it does, which is to copy.
+                if data.accepted && offer.version() < wl_data_offer::REQ_SET_ACTIONS_SINCE {
+                    source.choose_action(DndAction::Copy);
+                }
             } else if data.finished {
                 offer.post_error(
                     wl_data_offer::Error::InvalidFinish,

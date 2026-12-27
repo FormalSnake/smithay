@@ -40,7 +40,7 @@ use crate::{
     xwayland::{
         X11Surface, XwmHandler,
         xwm::{
-            Atoms, OwnedX11Window, XwmId, atom_from_mime, atoms_from_mimes, mimes_from_atoms,
+            Atoms, OwnedX11Window, XwmId, atoms_from_mimes, mimes_from_atoms,
             selection::{MAX_TRANSFERS, PendingTransfers, XWmSelection, make_room},
         },
     },
@@ -134,6 +134,27 @@ impl XWmDnd {
             drag.state.lock().unwrap().x11 = X11State::Finished;
         }
         self.xdnd_active.store(false, Ordering::Release);
+    }
+
+    /// Has the X client that drags find our window again, once the pointer is over none of X11.
+    pub fn show_proxy(&mut self) -> Result<(), ConnectionError> {
+        let Some(drag) = self.active_drag.as_ref() else {
+            return Ok(());
+        };
+        let mut state = drag.state.lock().unwrap();
+        if state.mapped {
+            return Ok(());
+        }
+        let conn = &self.selection.conn;
+        conn.map_window(*drag.target)?;
+        let mut configure = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        if let Some((w, h)) = state.pending_configure.take() {
+            configure = configure.width(Some(w as u32)).height(Some(h as u32));
+        }
+        conn.configure_window(*drag.target, &configure)?;
+        state.mapped = true;
+        // The client looks for it with its next step.
+        conn.flush()
     }
 
     pub fn has_window(&self, window: &X11Window) -> bool {
@@ -249,6 +270,7 @@ impl XWmDnd {
             wayland: WlState::Active,
             source: None,
             offered: Vec::new(),
+            types: Vec::new(),
             waiting: Vec::new(),
             pending_configure: None,
             metadata: SourceMetadata {
@@ -346,11 +368,7 @@ impl XWmDnd {
         }
 
         let accepts = (data[1] & 1) != 0;
-        let named = if state.version > 1 {
-            DndAction::from_x(data[4], &state.atoms)
-        } else {
-            DndAction::Copy
-        };
+        let named = DndAction::from_x(data[4], &state.atoms);
         let action = [named, DndAction::Copy]
             .into_iter()
             .find(|action| accepts && state.supported_actions.contains(action))
@@ -463,10 +481,17 @@ impl XWmDnd {
                 mimes_from_atoms(values, &self.selection.conn, &self.selection.atoms)?
             };
 
+            // The target asks for them in the middle of another client's request, where nobody can wait for an answer.
+            let atoms = atoms_from_mimes(&mimes, &self.selection.conn, &self.selection.atoms)?;
+            if atoms.len() != mimes.len() {
+                return Ok(());
+            }
+
             drag_state.x11 = X11State::Active;
             drag_state.told = None;
             drag_state.metadata.mime_types.clear();
-            drag_state.offered = mimes;
+            drag_state.types.clear();
+            drag_state.offered = mimes.into_iter().zip(atoms).collect();
             drag_state.version = version;
         }
 
@@ -500,7 +525,8 @@ impl XWmDnd {
             // Only now it is known what can be done with it.
             let offered = std::mem::take(&mut drag_state.offered);
             if !offered.is_empty() {
-                drag_state.metadata.mime_types = offered;
+                drag_state.metadata.mime_types = offered.iter().map(|(name, _)| name.clone()).collect();
+                drag_state.types = offered;
             }
 
             drag_state.send_status(&self.selection.conn, &self.selection.atoms, *drag.target)?;
@@ -529,6 +555,7 @@ impl XWmDnd {
             state.source = None;
             state.x11 = X11State::Left;
             state.metadata.mime_types.clear();
+            state.types.clear();
             state.offered.clear();
             state.waiting.clear();
             if !matches!(state.wayland, WlState::Active) {
@@ -561,19 +588,18 @@ impl XWmDnd {
         if state.version >= 1 {
             state.last_timestamp = Some(data[2]);
         }
-        let done = match state.wayland {
-            WlState::Cancelled => state.send_finished(conn, atoms, *drag.target, false),
-            // The target had read all of it before.
-            WlState::Finished => state.send_finished(conn, atoms, *drag.target, true),
-            WlState::Active | WlState::Dropped => {
-                let time = state.last_timestamp.unwrap_or(CURRENT_TIME);
-                let root = self.root;
+        let time = state.last_timestamp.unwrap_or(CURRENT_TIME);
+        // Also for a target that wanted no more than to ask: the source answers that before it hears of the end.
+        let asked = std::mem::take(&mut state.waiting)
+            .into_iter()
+            .try_for_each(|(atom, fd)| {
                 let pending = &self.selection.pending_transfers;
-                let mut waiting = std::mem::take(&mut state.waiting).into_iter();
-                waiting.try_for_each(|(mime_type, fd)| {
-                    ask_for_data(conn, atoms, root, pending, &mime_type, fd, time)
-                })
-            }
+                ask_for_data(conn, atoms, self.root, pending, atom, fd, time)
+            });
+        let done = match state.wayland {
+            WlState::Active | WlState::Dropped => asked,
+            WlState::Cancelled => state.send_finished(conn, atoms, *drag.target, false),
+            WlState::Finished => asked.and(state.send_finished(conn, atoms, *drag.target, true)),
         };
         // It is kept until the selection is that of another drag, which ends it.
         self.xdnd_active.store(false, Ordering::Release);
@@ -587,14 +613,10 @@ fn ask_for_data(
     atoms: &Atoms,
     root: X11Window,
     pending: &Mutex<PendingTransfers>,
-    mime_type: &str,
+    atom: Atom,
     fd: OwnedFd,
     time: u32,
 ) -> Result<(), ReplyOrIdError> {
-    let Some(atom) = atom_from_mime(mime_type, conn, atoms)? else {
-        warn!("Unable to determine atom for mime_type ({})", mime_type);
-        return Ok(());
-    };
     let window = conn.generate_id()?;
     conn.create_window(
         x11rb::COPY_DEPTH_FROM_PARENT,
@@ -672,9 +694,11 @@ struct XwmSourceState {
     version: u32,
 
     /// The types that the source has named, before it has said where it is and what it would do.
-    offered: Vec<String>,
+    offered: Vec<(String, Atom)>,
+    /// Those that the target knows of.
+    types: Vec<(String, Atom)>,
     /// What the target has asked for since the drop. The source gives it once it has dropped as well.
-    waiting: Vec<(String, OwnedFd)>,
+    waiting: Vec<(Atom, OwnedFd)>,
 
     metadata: SourceMetadata,
 }
@@ -686,11 +710,10 @@ impl XwmSourceState {
     }
 
     fn answer(&self) -> DndAction {
-        match self.active_action {
-            _ if !self.accepts || self.wayland == WlState::Cancelled => DndAction::None,
-            // A target of an old version names none.
-            DndAction::None => DndAction::Copy,
-            action => action,
+        if self.accepts && self.wayland != WlState::Cancelled {
+            self.active_action
+        } else {
+            DndAction::None
         }
     }
 
@@ -782,10 +805,10 @@ impl XwmDndSource {
         if matches!(state.wayland, WlState::Cancelled | WlState::Finished) {
             return;
         }
-        state.waiting.clear();
         state.wayland = if is_taken {
             WlState::Finished
         } else {
+            state.waiting.clear();
             WlState::Cancelled
         };
         let Some(conn) = self.conn.upgrade() else {
@@ -847,9 +870,17 @@ impl Source for XwmDndSource {
         // The target can keep its offer, and the selection can be that of another drag by now.
         let is_over = matches!(state.wayland, WlState::Cancelled | WlState::Finished)
             || !matches!(state.x11, X11State::Active | X11State::Dropped);
-        if is_over || !state.metadata.mime_types.iter().any(|m| m == mime_type) {
+        if is_over {
             return;
         }
+        let Some(atom) = state
+            .types
+            .iter()
+            .find(|(name, _)| name == mime_type)
+            .map(|(_, atom)| *atom)
+        else {
+            return;
+        };
 
         if let Err(err) = rustix::fs::fcntl_setfl(&fd, OFlags::WRONLY | OFlags::NONBLOCK) {
             warn!(?err, "Failed to restrict file descriptor");
@@ -858,7 +889,7 @@ impl Source for XwmDndSource {
         trace!("XDND Transfer from xwayland -> wayland");
         if state.wayland == WlState::Dropped && state.x11 == X11State::Active {
             if state.waiting.len() < MAX_TRANSFERS {
-                state.waiting.push((mime_type.to_string(), fd));
+                state.waiting.push((atom, fd));
             }
             return;
         }
@@ -871,7 +902,7 @@ impl Source for XwmDndSource {
             &self.atoms,
             self.root,
             &self.pending_transfers,
-            mime_type,
+            atom,
             fd,
             time,
         ) {
@@ -1243,30 +1274,9 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             return;
         };
         let Some(offer) = offer else {
-            // remap the proxy
             trace!("XDND grab left X11Surface, remapping proxy");
-
-            let xwm = data.xwm_state(xwm_id);
-            if let Some(active_drag) = xwm.dnd.active_drag.as_mut() {
-                let mut drag_state = active_drag.state.lock().unwrap();
-                if !drag_state.mapped {
-                    if let Err(err) = xwm.conn.map_window(*active_drag.target) {
-                        warn!("Unable to map proxy dnd window: {}", err);
-                        return;
-                    }
-
-                    let mut configure = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
-                    if let Some((w, h)) = drag_state.pending_configure.take() {
-                        configure = configure.width(Some(w as u32)).height(Some(h as u32));
-                    }
-                    if let Err(err) = xwm.conn.configure_window(*active_drag.target, &configure) {
-                        warn!("Unable to configure proxy dnd window: {}", err);
-                        return;
-                    }
-                    // The client looks for it with its next step.
-                    let _ = xwm.conn.flush();
-                    drag_state.mapped = true;
-                }
+            if let Err(err) = data.xwm_state(xwm_id).show_dnd_proxy() {
+                warn!("Unable to map proxy dnd window: {}", err);
             }
 
             return;
@@ -1281,18 +1291,30 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
     }
 
     fn drop<S: Source>(&self, data: &mut D, offer: Option<&mut XwmOfferData<S>>, _seat: &Seat<D>) {
-        // An X client that drops on an X11 window tells that itself.
-        let Some((xwm_id, offer)) = self.xwm_id().filter(|id| id.is_alive()).zip(offer) else {
+        let Some(xwm_id) = self.xwm_id().filter(|id| id.is_alive()) else {
             return;
         };
-        let refused = {
-            let mut state = offer.state.lock().unwrap();
-            state.dropped = true;
-            !state.pos_pending && !state.send_drop()
+        let Some(offer) = offer else {
+            // An X client that drops on an X11 window tells that itself, and is to find that window and not ours.
+            let dnd = &mut data.xwm_state(xwm_id).dnd;
+            if dnd
+                .active_drag
+                .as_ref()
+                .is_some_and(|drag| !drag.state.lock().unwrap().mapped)
+            {
+                dnd.active_drag = None;
+                dnd.xdnd_active.store(false, Ordering::Release);
+            }
+            return;
         };
-        if refused {
-            offer.source.cancel();
-            data.xwm_state(xwm_id).dnd.active_offer = None;
+        if !offer.validated() {
+            return;
+        }
+        let mut state = offer.state.lock().unwrap();
+        state.dropped = true;
+        // With a place that it has not answered yet, it hears of the drop after that.
+        if !state.pos_pending {
+            state.send_drop();
         }
     }
 }
