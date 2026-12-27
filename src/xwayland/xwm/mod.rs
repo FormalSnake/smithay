@@ -1636,6 +1636,12 @@ impl X11Wm {
     }
 }
 
+/// How much larger than its size in X11 the picture of a window is: Xwayland draws the border in it, and the place of the
+/// window is that of the border. One that is managed is configured without a border.
+fn border_of(override_redirect: bool, width: u16) -> i32 {
+    if override_redirect { 2 * width as i32 } else { 0 }
+}
+
 fn handle_event<D>(
     loop_handle: &LoopHandle<'_, D>,
     dh: &DisplayHandle,
@@ -1713,9 +1719,10 @@ where
             }
 
             let geo = conn.get_geometry(n.window)?.reply()?;
+            let border = border_of(n.override_redirect, geo.border_width);
             let geometry = Rectangle::<i32, Client>::new(
                 (geo.x as i32, geo.y as i32).into(),
-                (geo.width as i32, geo.height as i32).into(),
+                (geo.width as i32 + border, geo.height as i32 + border).into(),
             )
             .to_f64()
             .to_logical(xwm.client_scale.load(Ordering::Acquire))
@@ -1939,9 +1946,10 @@ where
             trace!(window = ?n, "configured X11 Window");
 
             let client_scale = xwm.client_scale.load(Ordering::Acquire);
+            let border = border_of(n.override_redirect, n.border_width);
             let geometry = Rectangle::<i32, Client>::new(
                 (n.x as i32, n.y as i32).into(),
-                (n.width as i32, n.height as i32).into(),
+                (n.width as i32 + border, n.height as i32 + border).into(),
             )
             .to_f64()
             .to_logical(client_scale)
