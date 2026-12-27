@@ -1636,10 +1636,23 @@ impl X11Wm {
     }
 }
 
-/// How much larger than its size in X11 the picture of a window is: Xwayland draws the border in it, and the place of the
-/// window is that of the border. One that is managed is configured without a border.
-fn border_of(override_redirect: bool, width: u16) -> i32 {
-    if override_redirect { 2 * width as i32 } else { 0 }
+/// The place of a window with this place, size and border in X11, and the size of its picture. Xwayland draws the border in that,
+/// and the place is that of the border. A window that is managed is configured without one.
+fn geometry_with_border(
+    client_scale: f64,
+    (x, y): (i16, i16),
+    (width, height): (u16, u16),
+    border: u16,
+    override_redirect: bool,
+) -> Rectangle<i32, Logical> {
+    let border = if override_redirect { 2 * border as i32 } else { 0 };
+    Rectangle::<i32, Client>::new(
+        (x as i32, y as i32).into(),
+        (width as i32 + border, height as i32 + border).into(),
+    )
+    .to_f64()
+    .to_logical(client_scale)
+    .to_i32_round()
 }
 
 fn handle_event<D>(
@@ -1719,14 +1732,13 @@ where
             }
 
             let geo = conn.get_geometry(n.window)?.reply()?;
-            let border = border_of(n.override_redirect, geo.border_width);
-            let geometry = Rectangle::<i32, Client>::new(
-                (geo.x as i32, geo.y as i32).into(),
-                (geo.width as i32 + border, geo.height as i32 + border).into(),
-            )
-            .to_f64()
-            .to_logical(xwm.client_scale.load(Ordering::Acquire))
-            .to_i32_round();
+            let geometry = geometry_with_border(
+                xwm.client_scale.load(Ordering::Acquire),
+                (geo.x, geo.y),
+                (geo.width, geo.height),
+                geo.border_width,
+                n.override_redirect,
+            );
 
             let surface = X11Surface::new(
                 Some(xwm),
@@ -1809,7 +1821,17 @@ where
                     // override-redirect and later set the flag to false before mapping.
                     // In that case, we set the X11Surface's override-redirect state to false here
                     // to prevent `set_mapped` and `configure` from failing.
-                    surface.state.lock().unwrap().override_redirect = false;
+                    let was_override_redirect =
+                        std::mem::replace(&mut surface.state.lock().unwrap().override_redirect, false);
+                    if was_override_redirect {
+                        surface.state.lock().unwrap().last_configure = geometry_with_border(
+                            xwm.client_scale.load(Ordering::Acquire),
+                            (geo.x, geo.y),
+                            (geo.width, geo.height),
+                            geo.border_width,
+                            false,
+                        );
+                    }
 
                     // Read initial _NET_WM_STATE set by the client before mapping.
                     // Per EWMH spec, clients may set _NET_WM_STATE prior to mapping
@@ -1856,7 +1878,20 @@ where
                 .cloned()
             {
                 // Client may have changed override-redirect flag since window creation
-                surface.state.lock().unwrap().override_redirect = n.override_redirect;
+                let was_override_redirect = std::mem::replace(
+                    &mut surface.state.lock().unwrap().override_redirect,
+                    n.override_redirect,
+                );
+                if n.override_redirect && !was_override_redirect {
+                    let geo = conn.get_geometry(n.window)?.reply()?;
+                    surface.state.lock().unwrap().last_configure = geometry_with_border(
+                        xwm.client_scale.load(Ordering::Acquire),
+                        (geo.x, geo.y),
+                        (geo.width, geo.height),
+                        geo.border_width,
+                        true,
+                    );
+                }
 
                 if n.override_redirect {
                     drop(_guard);
@@ -1946,14 +1981,13 @@ where
             trace!(window = ?n, "configured X11 Window");
 
             let client_scale = xwm.client_scale.load(Ordering::Acquire);
-            let border = border_of(n.override_redirect, n.border_width);
-            let geometry = Rectangle::<i32, Client>::new(
-                (n.x as i32, n.y as i32).into(),
-                (n.width as i32 + border, n.height as i32 + border).into(),
-            )
-            .to_f64()
-            .to_logical(client_scale)
-            .to_i32_round();
+            let geometry = geometry_with_border(
+                client_scale,
+                (n.x, n.y),
+                (n.width, n.height),
+                n.border_width,
+                n.override_redirect,
+            );
 
             if let Some(surface) = xwm
                 .windows
