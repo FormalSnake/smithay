@@ -13,6 +13,8 @@
 
 use std::os::unix::io::OwnedFd;
 
+use wayland_server::backend::ClientId;
+
 use crate::input::{Seat, SeatHandler};
 
 pub mod data_device;
@@ -35,6 +37,14 @@ pub trait SelectionHandler: Sized + SeatHandler {
     /// A client has set the selection, or has taken it away, also by destroying its source
     #[allow(unused_variables)]
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {}
+
+    /// Whether a client that follows the selection through a data control protocol is given what it asks for.
+    ///
+    /// When it is not, the pipe is closed with nothing in it.
+    #[allow(unused_variables)]
+    fn may_follow(&mut self, client: &ClientId) -> bool {
+        true
+    }
 
     /// A client requested to read the server-set selection.
     ///
