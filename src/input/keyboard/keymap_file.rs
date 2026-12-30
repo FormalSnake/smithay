@@ -36,30 +36,53 @@ struct KeymapFileInner {
 impl KeymapFile {
     /// Turn the keymap into a string using KEYMAP_FORMAT_TEXT_V1, create a sealed file for it, and store the string
     pub fn new(keymap: &Keymap) -> Self {
-        let name = c"smithay-keymap";
         let keymap = keymap.get_as_string(KEYMAP_FORMAT_TEXT_V1);
-        let sealed = SealedFile::with_content(name, &CString::new(keymap.as_str()).unwrap());
+        let sealed = Self::seal(&keymap);
 
         if let Err(err) = sealed.as_ref() {
             error!("Error when creating sealed keymap file: {}", err);
         }
 
+        Self::with_file(keymap, sealed.ok())
+    }
+
+    /// Like [`Self::new`], for a keymap in KEYMAP_FORMAT_TEXT_V1 that clients are to get as it is
+    ///
+    /// Fails if there is no sealed file, so sending this one never has to write a file where that is shareable.
+    pub fn from_text(keymap: String) -> std::io::Result<Self> {
+        let sealed = Self::seal(&keymap)?;
+        Ok(Self::with_file(keymap, Some(sealed)))
+    }
+
+    fn seal(keymap: &str) -> std::io::Result<SealedFile> {
+        SealedFile::with_content(c"smithay-keymap", &CString::new(keymap)?)
+    }
+
+    fn with_file(keymap: String, sealed: Option<SealedFile>) -> Self {
         Self(Arc::new(KeymapFileInner {
             id: KeymapFileId::for_keymap(&keymap),
-            sealed: sealed.ok(),
+            sealed,
             keymap,
         }))
     }
 
     #[cfg(feature = "wayland_frontend")]
     /// Run a closure with the file descriptor to ensure safety
+    ///
+    /// Without `supports_sealed` the file is one that can be mapped with `MAP_SHARED`. Only where the sealed
+    /// one cannot, a file is written for this call.
     pub fn with_fd<F>(&self, supports_sealed: bool, cb: F) -> Result<(), std::io::Error>
     where
         F: FnOnce(BorrowedFd<'_>, usize),
     {
         use std::{io::Write, path::PathBuf};
 
-        if let Some(file) = supports_sealed.then_some(self.0.sealed.as_ref()).flatten() {
+        if let Some(file) = self
+            .0
+            .sealed
+            .as_ref()
+            .filter(|file| supports_sealed || file.is_shareable())
+        {
             cb(file.as_fd(), file.size());
         } else {
             let dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -122,5 +145,37 @@ mod tests {
         let keymap_file = KeymapFile::new(&keymap);
 
         assert_ne!(keymap_file.id().0, [0_u8; 16]);
+    }
+
+    #[cfg(all(feature = "wayland_frontend", target_os = "linux"))]
+    #[test]
+    fn test_keymap_file_is_shared_and_read_only() {
+        use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+
+        let file = KeymapFile::from_text("keymap".into()).unwrap();
+        let mut files = Vec::new();
+        for supports_sealed in [false, true] {
+            file.with_fd(supports_sealed, |fd, size| {
+                files.push(rustix::fs::fstat(fd).unwrap().st_ino);
+                assert_eq!(size, 7);
+                let map =
+                    |access| unsafe { mmap(std::ptr::null_mut(), size, access, MapFlags::SHARED, fd, 0) };
+                let read = map(ProtFlags::READ).unwrap();
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(read.cast::<u8>(), size) },
+                    b"keymap\0"
+                );
+                unsafe { munmap(read, size) }.unwrap();
+                assert!(map(ProtFlags::READ | ProtFlags::WRITE).is_err());
+                assert!(rustix::io::pwrite(fd, b"x", 0).is_err());
+            })
+            .unwrap();
+        }
+        assert_eq!(files[0], files[1]);
+    }
+
+    #[test]
+    fn test_keymap_text_with_a_zero_is_no_file() {
+        assert!(KeymapFile::from_text("key\0map".into()).is_err());
     }
 }

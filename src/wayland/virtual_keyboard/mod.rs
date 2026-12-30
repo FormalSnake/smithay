@@ -36,6 +36,13 @@
 //! client may send the `no_keymap` format to use the existing seat keymap, in
 //! which case it will be `None`.
 //!
+//! A client's keymap can take long to compile. [`VirtualKeyboardHandler::compile_keymap`]
+//! does it in place unless the compositor implements it, e.g. to do it in another
+//! process. What the client requests meanwhile, with any of its virtual keyboards,
+//! waits for the keymap. See [`VirtualKeyboardHandler::input_target`] for what
+//! happens to it when the keyboard focus changes, and
+//! [`VirtualKeyboardHandler::replay_requests`] for how much is done at a time.
+//!
 //! Requests with no [`InputEvent`] equivalent are [`InputEvent::Special`] (see
 //! [`VirtualKeyboardSpecialEvent`]).
 //!
@@ -63,7 +70,7 @@
 //! VirtualKeyboardManagerState::new::<State, _>(&display_handle, |_client| true);
 //! ```
 
-use std::os::unix::io::OwnedFd;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -74,21 +81,27 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, backend::ClientId,
-    backend::GlobalId, protocol::wl_keyboard::KeymapFormat, protocol::wl_seat::WlSeat,
+    backend::GlobalId, backend::protocol::ProtocolError, protocol::wl_keyboard::KeymapFormat,
+    protocol::wl_seat::WlSeat,
 };
-use xkbcommon::xkb;
 
 use crate::backend::input::{InputEvent, InputTime, KeyState};
 use crate::input::keyboard::{KeyboardSource, KeymapFile};
-use crate::wayland::{Dispatch2, GlobalData, GlobalDispatch2};
+use crate::wayland::{Dispatch2, GlobalDispatch2};
 
 const MANAGER_VERSION: u32 = 1;
 
 mod input;
+mod keymap;
+mod waiting;
 
 pub use input::{
     VirtualKeyboardBackend, VirtualKeyboardDevice, VirtualKeyboardKeyEvent, VirtualKeyboardSpecialEvent,
 };
+pub use keymap::{ClientKeymap, MAX_KEYMAP_SIZE};
+pub use waiting::{PendingKeymap, WaitingRequests};
+
+use waiting::Queues;
 
 /// Handler for virtual keyboard input events.
 pub trait VirtualKeyboardHandler {
@@ -97,6 +110,49 @@ pub trait VirtualKeyboardHandler {
     /// Process it the same way as any other
     /// [`InputBackend`](crate::backend::input::InputBackend).
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>);
+
+    /// Compile a keymap that a client sent.
+    ///
+    /// The implementation has to end in a call of [`PendingKeymap::compiled`] or
+    /// [`PendingKeymap::refuse`], now or later. Until then all requests of the
+    /// client's virtual keyboards wait. A client has one keymap compiled at a time.
+    ///
+    /// The default implementation blocks until the keymap is compiled.
+    fn compile_keymap(&mut self, pending: PendingKeymap, keymap: ClientKeymap)
+    where
+        Self: Sized,
+    {
+        let keymap = keymap.compile().map(|keymap| KeymapFile::new(&keymap));
+        pending.compiled(self, keymap);
+    }
+
+    /// Do what a client requested while it waited for a keymap.
+    ///
+    /// The implementation has to end in a call of [`WaitingRequests::replay`], now
+    /// or later. One that wants others to have a turn in between does a part of
+    /// the requests and returns to its event loop when it is called for the rest.
+    ///
+    /// The default implementation does all of them at once.
+    fn replay_requests(&mut self, requests: WaitingRequests)
+    where
+        Self: Sized,
+    {
+        requests.replay(self, usize::MAX);
+    }
+
+    /// A number that stands for what the input of `device` goes to now.
+    ///
+    /// Return another one each time that the keyboard focus changes. A key press
+    /// that has waited for a keymap is dropped if this changed since, so that it
+    /// doesn't end up in a window it wasn't meant for. Modifiers that have waited
+    /// as long are only handled with the next key press that is not dropped, since
+    /// they say what is held from then on.
+    ///
+    /// By default all input counts as meant for whatever has the focus in its turn.
+    fn input_target(&self, device: &VirtualKeyboardDevice) -> u64 {
+        let _ = device;
+        0
+    }
 }
 
 /// State of wp misc virtual keyboard protocol
@@ -109,6 +165,13 @@ pub struct VirtualKeyboardManagerState {
 #[allow(missing_debug_implementations)]
 pub struct VirtualKeyboardManagerGlobalData {
     filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
+    queues: Queues,
+}
+
+/// User data for ZwpVirtualKeyboardManagerV1
+#[derive(Debug)]
+pub struct VirtualKeyboardManagerUserData {
+    queues: Queues,
 }
 
 impl VirtualKeyboardManagerState {
@@ -116,7 +179,7 @@ impl VirtualKeyboardManagerState {
     pub fn new<D, F>(display: &DisplayHandle, filter: F) -> Self
     where
         D: GlobalDispatch<ZwpVirtualKeyboardManagerV1, VirtualKeyboardManagerGlobalData>,
-        D: Dispatch<ZwpVirtualKeyboardManagerV1, GlobalData>,
+        D: Dispatch<ZwpVirtualKeyboardManagerV1, VirtualKeyboardManagerUserData>,
         D: Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData>,
         D: VirtualKeyboardHandler,
         D: 'static,
@@ -124,6 +187,7 @@ impl VirtualKeyboardManagerState {
     {
         let data = VirtualKeyboardManagerGlobalData {
             filter: Box::new(filter),
+            queues: Queues::default(),
         };
         let global = display.create_global::<D, ZwpVirtualKeyboardManagerV1, _>(MANAGER_VERSION, data);
 
@@ -138,7 +202,7 @@ impl VirtualKeyboardManagerState {
 
 impl<D> GlobalDispatch2<ZwpVirtualKeyboardManagerV1, D> for VirtualKeyboardManagerGlobalData
 where
-    D: Dispatch<ZwpVirtualKeyboardManagerV1, GlobalData>,
+    D: Dispatch<ZwpVirtualKeyboardManagerV1, VirtualKeyboardManagerUserData>,
     D: Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData>,
     D: VirtualKeyboardHandler,
     D: 'static,
@@ -151,7 +215,8 @@ where
         resource: New<ZwpVirtualKeyboardManagerV1>,
         data_init: &mut DataInit<'_, D>,
     ) {
-        data_init.init(resource, GlobalData);
+        let queues = self.queues.clone();
+        data_init.init(resource, VirtualKeyboardManagerUserData { queues });
     }
 
     fn can_view(&self, client: &Client) -> bool {
@@ -159,7 +224,7 @@ where
     }
 }
 
-impl<D> Dispatch2<ZwpVirtualKeyboardManagerV1, D> for GlobalData
+impl<D> Dispatch2<ZwpVirtualKeyboardManagerV1, D> for VirtualKeyboardManagerUserData
 where
     D: Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData>,
     D: VirtualKeyboardHandler,
@@ -168,10 +233,10 @@ where
     fn request(
         &self,
         _state: &mut D,
-        _client: &Client,
+        client: &Client,
         _resource: &ZwpVirtualKeyboardManagerV1,
         request: zwp_virtual_keyboard_manager_v1::Request,
-        _handle: &DisplayHandle,
+        display: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
     ) {
         match request {
@@ -181,9 +246,16 @@ where
                     VirtualKeyboardUserData {
                         data: Arc::new(VirtualKeyboardData {
                             seat,
+                            client: client.clone(),
+                            display: display.clone(),
+                            queues: self.queues.clone(),
+                            is_destroyed: AtomicBool::new(false),
+                            is_gone: AtomicBool::new(false),
                             has_keymap: AtomicBool::new(false),
                             keymap: Mutex::new(None),
                             pressed_keys: Mutex::new(Vec::new()),
+                            dropped_keys: Mutex::new(HashSet::new()),
+                            late_modifiers: Mutex::new(None),
                             source: KeyboardSource::new_auxiliary(),
                         }),
                     },
@@ -203,11 +275,22 @@ pub struct VirtualKeyboardUserData {
 #[derive(Debug)]
 struct VirtualKeyboardData {
     seat: WlSeat,
+    client: Client,
+    display: DisplayHandle,
+    queues: Queues,
+    /// The client has destroyed the keyboard, which is not how it ends when the client does.
+    is_destroyed: AtomicBool,
+    /// Nothing that still waits for this keyboard is done.
+    is_gone: AtomicBool,
     /// Whether a keymap request was accepted. Even if set, there may still be
     /// no keymap if `no_keymap` was explicitly requested.
     has_keymap: AtomicBool,
     keymap: Mutex<Option<KeymapFile>>,
     pressed_keys: Mutex<Vec<u32>>,
+    /// The keys whose press was dropped, and whose release is as well.
+    dropped_keys: Mutex<HashSet<u32>>,
+    /// The last `modifiers` request that came too late for what it was meant for.
+    late_modifiers: Mutex<Option<zwp_virtual_keyboard_v1::Request>>,
     source: KeyboardSource,
 }
 
@@ -233,19 +316,67 @@ where
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
+        // The device is removed in `destroyed`, which follows.
+        if matches!(request, zwp_virtual_keyboard_v1::Request::Destroy) {
+            self.data.is_destroyed.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.device(virtual_keyboard).requested(state, request);
+    }
+
+    fn destroyed(&self, state: &mut D, _client: ClientId, virtual_keyboard: &ZwpVirtualKeyboardV1) {
+        self.device(virtual_keyboard).gone(state);
+    }
+}
+
+impl VirtualKeyboardDevice {
+    fn set_keymap<D: VirtualKeyboardHandler>(&self, state: &mut D, keymap: Option<KeymapFile>) {
+        *self.data.keymap.lock().unwrap() = keymap;
+        let device = self.clone();
+        state.process_virtual_keyboard_event(if self.data.has_keymap.swap(true, Ordering::Relaxed) {
+            InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device })
+        } else {
+            InputEvent::DeviceAdded { device }
+        });
+    }
+
+    /// Ends the client, whether or not the keyboard still has an object that can have an error.
+    fn post_error(&self, message: &str) {
+        let code = zwp_virtual_keyboard_v1::Error::NoKeymap;
+        if self.keyboard.is_alive() {
+            self.keyboard.post_error(code, message);
+            return;
+        }
+        let error = ProtocolError {
+            code: code as u32,
+            object_id: self.keyboard.id().protocol_id(),
+            object_interface: ZwpVirtualKeyboardV1::interface().name.into(),
+            message: message.into(),
+        };
+        self.data.client.kill(&self.data.display, error);
+    }
+
+    /// Does what the client requested. With `is_stale` that was meant for something that has
+    /// lost the keyboard focus since.
+    fn perform<D: VirtualKeyboardHandler>(
+        &self,
+        state: &mut D,
+        request: zwp_virtual_keyboard_v1::Request,
+        is_stale: bool,
+    ) {
         match request {
             zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
-                let keymap = if format == KeymapFormat::NoKeymap as u32 {
+                if format == KeymapFormat::NoKeymap as u32 {
                     // Use the current seat keymap to process keycodes.
-                    None
+                    self.set_keymap(state, None);
                 } else if format == KeymapFormat::XkbV1 as u32 {
-                    match compile_keymap(fd, size as usize) {
-                        Some(keymap) => Some(KeymapFile::new(&keymap)),
-                        // Client will get a `no_keymap` error on the next `key`
-                        // request if no other keymap requests have succeeded
-                        // yet.
-                        None => return,
-                    }
+                    let Some(keymap) = ClientKeymap::new(fd, size as usize) else {
+                        let most = format!("a keymap has at most {MAX_KEYMAP_SIZE} bytes, not {size}.");
+                        self.fail(state, &most);
+                        return;
+                    };
+                    let pending = self.begin_keymap();
+                    state.compile_keymap(pending, keymap);
                 } else {
                     // TODO: uncomment this once zwp_virtual_keyboard_v1 is updated
                     // virtual_keyboard.post_error(
@@ -253,19 +384,6 @@ where
                     //     "invalid keymap format",
                     // );
                     warn!("Client sent an unsupported keymap format: {format}");
-                    return;
-                };
-
-                *self.data.keymap.lock().unwrap() = keymap;
-                let added = !self.data.has_keymap.swap(true, Ordering::Relaxed);
-
-                let device = self.device(virtual_keyboard);
-                if added {
-                    state.process_virtual_keyboard_event(InputEvent::DeviceAdded { device });
-                } else {
-                    state.process_virtual_keyboard_event(InputEvent::Special(
-                        VirtualKeyboardSpecialEvent::KeymapChanged { device },
-                    ));
                 }
             }
             zwp_virtual_keyboard_v1::Request::Key {
@@ -274,10 +392,7 @@ where
                 state: key_state,
             } => {
                 if !self.data.has_keymap.load(Ordering::Relaxed) {
-                    virtual_keyboard.post_error(
-                        zwp_virtual_keyboard_v1::Error::NoKeymap,
-                        "`key` sent before keymap.",
-                    );
+                    self.fail(state, "`key` sent before keymap.");
                     return;
                 }
 
@@ -291,6 +406,20 @@ where
                     // 2 => KeyState::Repeated,
                     _ => KeyState::Pressed,
                 };
+
+                if key_state == KeyState::Pressed {
+                    if is_stale {
+                        self.data.dropped_keys.lock().unwrap().insert(key);
+                        return;
+                    }
+                    self.data.dropped_keys.lock().unwrap().remove(&key);
+                    let late = self.data.late_modifiers.lock().unwrap().take();
+                    if let Some(late) = late {
+                        self.perform(state, late, false);
+                    }
+                } else if self.data.dropped_keys.lock().unwrap().remove(&key) {
+                    return;
+                }
 
                 // Tracked so `destroyed` can release held keys.
                 {
@@ -307,7 +436,7 @@ where
 
                 state.process_virtual_keyboard_event(InputEvent::Keyboard {
                     event: VirtualKeyboardKeyEvent {
-                        device: self.device(virtual_keyboard),
+                        device: self.clone(),
                         time,
                         key,
                         state: key_state,
@@ -321,16 +450,24 @@ where
                 group,
             } => {
                 if !self.data.has_keymap.load(Ordering::Relaxed) {
-                    virtual_keyboard.post_error(
-                        zwp_virtual_keyboard_v1::Error::NoKeymap,
-                        "`modifiers` sent before keymap.",
-                    );
+                    self.fail(state, "`modifiers` sent before keymap.");
+                    return;
+                }
+
+                *self.data.late_modifiers.lock().unwrap() =
+                    is_stale.then_some(zwp_virtual_keyboard_v1::Request::Modifiers {
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                    });
+                if is_stale {
                     return;
                 }
 
                 state.process_virtual_keyboard_event(InputEvent::Special(
                     VirtualKeyboardSpecialEvent::Modifiers {
-                        device: self.device(virtual_keyboard),
+                        device: self.clone(),
                         mods_depressed,
                         mods_latched,
                         mods_locked,
@@ -338,20 +475,18 @@ where
                     },
                 ));
             }
-            zwp_virtual_keyboard_v1::Request::Destroy => {
-                // no-op; the device is removed in `destroyed`
-            }
+            zwp_virtual_keyboard_v1::Request::Destroy => self.removed(state),
             _ => unreachable!(),
         }
     }
 
-    fn destroyed(&self, state: &mut D, _client: ClientId, virtual_keyboard: &ZwpVirtualKeyboardV1) {
+    fn removed<D: VirtualKeyboardHandler>(&self, state: &mut D) {
         // The device only exists once a keymap request was accepted.
-        if !self.data.has_keymap.load(Ordering::Relaxed) {
+        if !self.data.has_keymap.swap(false, Ordering::Relaxed) {
             return;
         }
 
-        let device = self.device(virtual_keyboard);
+        let device = self.clone();
 
         // A client may destroy the keyboard, or die, with keys still down.
         // Release them here like how libinput does with an unplugged keyboard.
@@ -381,31 +516,4 @@ where
         // changed).
         state.process_virtual_keyboard_event(InputEvent::DeviceRemoved { device });
     }
-}
-
-/// Compile a client-supplied `xkb_v1` keymap, returning it if valid.
-fn compile_keymap(fd: OwnedFd, size: usize) -> Option<xkb::Keymap> {
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    // SAFETY: we can map the keymap into the memory.
-    let keymap = match unsafe {
-        xkb::Keymap::new_from_fd(
-            &context,
-            fd,
-            size,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-    } {
-        Ok(Some(keymap)) => keymap,
-        Ok(None) => {
-            warn!("Failed to compile virtual keyboard keymap");
-            return None;
-        }
-        Err(err) => {
-            warn!("Failed to map virtual keyboard keymap: {err:?}");
-            return None;
-        }
-    };
-
-    Some(keymap)
 }

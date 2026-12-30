@@ -91,6 +91,14 @@ impl VirtualKeyboardDevice {
         self.keyboard.client()
     }
 
+    /// The client that created this virtual keyboard, whether it's still alive or not.
+    ///
+    /// What a client typed can be handled after it has destroyed the keyboard, since
+    /// that waits for a keymap to be compiled.
+    pub fn creator(&self) -> &Client {
+        &self.data.client
+    }
+
     /// The [`KeyboardSource`] for this device's key events.
     ///
     /// Pass this to `KeyboardHandle::input_from_source` so a key event sent for

@@ -17,6 +17,7 @@ use std::{
 pub struct SealedFile {
     file: File,
     size: usize,
+    is_shareable: bool,
 }
 
 impl SealedFile {
@@ -39,14 +40,21 @@ impl SealedFile {
 
         file.seek(std::io::SeekFrom::Start(0))?;
 
-        rustix::fs::fcntl_add_seals(
-            &file,
-            SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
-        )?;
+        let seals = SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW;
+        // Nothing has mapped the file yet, so this keeps everybody from writing to it as `WRITE`
+        // does. Unlike with that, it can still be mapped with `MAP_SHARED` for reading.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let is_shareable = rustix::fs::fcntl_add_seals(&file, seals | SealFlags::FUTURE_WRITE).is_ok();
+        #[cfg(target_os = "freebsd")]
+        let is_shareable = false;
+        if !is_shareable {
+            rustix::fs::fcntl_add_seals(&file, seals | SealFlags::WRITE)?;
+        }
 
         Ok(Self {
             file,
             size: data.len(),
+            is_shareable,
         })
     }
 
@@ -92,7 +100,13 @@ impl SealedFile {
         Ok(Self {
             file: file_rdonly,
             size: data.len(),
+            is_shareable: true,
         })
+    }
+
+    /// Whether the file can be mapped with `MAP_SHARED` for reading, and not only with `MAP_PRIVATE`.
+    pub fn is_shareable(&self) -> bool {
+        self.is_shareable
     }
 
     /// Size of the data contained in the sealed file.
