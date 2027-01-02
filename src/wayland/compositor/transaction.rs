@@ -44,7 +44,8 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-use wayland_server::{DisplayHandle, Resource, Weak, protocol::wl_surface::WlSurface};
+use indexmap::{IndexMap, map::Entry};
+use wayland_server::{DisplayHandle, Resource, Weak, backend::ObjectId, protocol::wl_surface::WlSurface};
 
 use crate::utils::Serial;
 
@@ -110,20 +111,25 @@ impl Blocker for Barrier {
 
 #[derive(Default)]
 struct TransactionState {
-    surfaces: Vec<(Weak<WlSurface>, Serial)>,
+    // in the order they are applied in, and found by id, as one commit can bring thousands of subsurfaces
+    surfaces: IndexMap<ObjectId, (Weak<WlSurface>, Serial)>,
     blockers: Vec<Box<dyn Blocker + Send>>,
 }
 
 impl TransactionState {
     fn insert(&mut self, surface: WlSurface, id: Serial) {
-        if let Some(place) = self.surfaces.iter_mut().find(|place| place.0 == surface) {
+        match self.surfaces.entry(surface.id()) {
             // the surface is already in the list, update the serial
-            if place.1 < id {
-                place.1 = id;
+            Entry::Occupied(mut place) => {
+                let (_, known) = place.get_mut();
+                if *known < id {
+                    *known = id;
+                }
             }
-        } else {
             // the surface is not in the list, insert it
-            self.surfaces.push((surface.downgrade(), id));
+            Entry::Vacant(place) => {
+                place.insert((surface.downgrade(), id));
+            }
         }
     }
 }
@@ -195,7 +201,7 @@ impl PendingTransaction {
         }
         // fuse our surfaces into our new transaction state
         self.with_inner_state(|state| {
-            for (surface, id) in my_state.surfaces {
+            for (surface, id) in my_state.surfaces.into_values() {
                 if let Ok(surface) = surface.upgrade() {
                     state.insert(surface, id);
                 }
@@ -214,7 +220,12 @@ impl PendingTransaction {
             match inner {
                 TransactionInner::Data(TransactionState {
                     surfaces, blockers, ..
-                }) => return Transaction { surfaces, blockers },
+                }) => {
+                    return Transaction {
+                        surfaces: surfaces.into_values().collect(),
+                        blockers,
+                    };
+                }
                 TransactionInner::Fused(into) => self.inner = into,
             }
         }
